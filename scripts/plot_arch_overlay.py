@@ -3,7 +3,7 @@ from PIL import Image, ImageDraw, ImageFont
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
-from matplotlib.patches import FancyBboxPatch, FancyArrowPatch
+from matplotlib.patches import FancyBboxPatch, FancyArrowPatch, Ellipse, Rectangle, Arc
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT_DIR = os.path.join(REPO_ROOT, "figures")
@@ -13,15 +13,33 @@ HELVETICA_TTC = "/System/Library/Fonts/Helvetica.ttc"
 os.makedirs(OUT_DIR, exist_ok=True)
 os.makedirs(BUILD_DIR, exist_ok=True)
 
+
+def load_font(size: int, bold: bool = False):
+    if os.path.exists(HELVETICA_TTC):
+        return ImageFont.truetype(HELVETICA_TTC, size, index=1 if bold else 0)
+    fallback_candidates = (
+        ["/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+         "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"]
+        if bold else
+        ["/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+         "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"]
+    )
+    for fp in fallback_candidates:
+        if os.path.exists(fp):
+            return ImageFont.truetype(fp, size)
+    return ImageFont.load_default()
+
+
 base_img = Image.open(BASE_IMG_PATH).convert("RGBA")
 W0, H0 = base_img.size  # 2885 x 2930
 
 LEFT_PAD = 220
-RIGHT_PAD = 1030
-W = LEFT_PAD + W0 + RIGHT_PAD  # 4135
+RIGHT_PAD = 1050
+W = LEFT_PAD + W0 + RIGHT_PAD  # 4155
 H = H0
+dpi = 300
 
-# Exact sampled draw.io / diagrams.net colors from qwen_official_arch_base.png
+# Sampled draw.io / diagrams.net colors from qwen_official_arch_base.png
 C_STROKE = "#2F3742"
 C_CONT_BORDER = "#4B5563"
 C_DASH_BORDER = "#78909C"
@@ -33,10 +51,9 @@ C_GR_WRITE_FILL = "#DCE8EA"
 C_GR_WRITE_BORDER = "#5B7A8C"
 C_QSA_FILL = "#E8EFDF"
 C_VOCAB_FILL = "#E1D5E7"
-C_VOCAB_BORDER = "#9673A6"
+C_VOCAB_CAP = "#EFE7F4"
+C_VOCAB_BORDER = "#826192"
 
-# Render vector boxes & orthogonal arrows onto a transparent RGBA layer
-dpi = 300
 fig = plt.figure(figsize=(W / dpi, H / dpi), dpi=dpi)
 fig.patch.set_alpha(0.0)
 ax = fig.add_axes([0.0, 0.0, 1.0, 1.0])
@@ -46,7 +63,7 @@ ax.set_ylim(H, 0)
 ax.axis("off")
 
 
-def add_rbox(x0, y0, x1, y1, fc, ec, lw=1.35, ls="-", r=18, z=4):
+def add_rbox(x0, y0, x1, y1, fc, ec, lw=1.35, ls="-", r=16, z=4):
     patch = FancyBboxPatch(
         (x0, y0), x1 - x0, y1 - y0,
         boxstyle=f"round,pad=0,rounding_size={r}",
@@ -56,15 +73,27 @@ def add_rbox(x0, y0, x1, y1, fc, ec, lw=1.35, ls="-", r=18, z=4):
     return patch
 
 
-def ortho_arrow(pts):
+def ortho_arrow(pts, z=6):
     if len(pts) > 2:
         ax.plot([p[0] for p in pts[:-1]], [p[1] for p in pts[:-1]],
-                color=C_STROKE, linewidth=1.4, zorder=6)
+                color=C_STROKE, linewidth=1.4, zorder=z)
     ax.add_patch(FancyArrowPatch(
         pts[-2], pts[-1],
         arrowstyle="-|>,head_length=6.5,head_width=4.2",
-        color=C_STROKE, linewidth=1.4, zorder=6,
+        color=C_STROKE, linewidth=1.4, zorder=z,
     ))
+
+
+def draw_cylinder(x0, y_top, x1, y_bot, ry=24, fc=C_VOCAB_FILL, cap_fc=C_VOCAB_CAP, ec=C_VOCAB_BORDER, lw=1.45, z=4):
+    w = x1 - x0
+    xc = (x0 + x1) / 2.0
+    ax.add_patch(Ellipse((xc, y_bot), w, ry * 2, facecolor=fc, edgecolor="none", zorder=z))
+    ax.add_patch(Rectangle((x0, y_top), w, y_bot - y_top, facecolor=fc, edgecolor="none", zorder=z))
+    ax.add_patch(Arc((xc, y_bot), w, ry * 2, angle=0, theta1=0, theta2=180,
+                     edgecolor=ec, linewidth=lw, zorder=z + 0.2))
+    ax.plot([x0, x0], [y_top, y_bot], color=ec, linewidth=lw, zorder=z + 0.2)
+    ax.plot([x1, x1], [y_top, y_bot], color=ec, linewidth=lw, zorder=z + 0.2)
+    ax.add_patch(Ellipse((xc, y_top), w, ry * 2, facecolor=cap_fc, edgecolor=ec, linewidth=lw, zorder=z + 0.3))
 
 
 # 1. Left Stack Orthogonal m = 3 Bypass (GDN Layer L-3 -> QSA Layer L)
@@ -83,68 +112,84 @@ ax.add_patch(FancyArrowPatch(
 
 # 2. Right Sidecar Group (matches official Hybrid Block x L/4 outer frame)
 cx0 = LEFT_PAD + 2991
-cx1 = LEFT_PAD + 3831
+cx1 = LEFT_PAD + 3851
 cy0 = 910
-cy1 = 2508
+cy1 = 2520
 
-# Outer dashed frame (#78909C)
 add_rbox(cx0, cy0, cx1, cy1, fc="none", ec=C_DASH_BORDER, lw=1.5, ls=(0, (6, 5)), r=4, z=2)
 
-# Inner rounded container (#F4F6F9, #4B5563)
-in_x0 = LEFT_PAD + 3046
-in_x1 = LEFT_PAD + 3776
-add_rbox(in_x0, 965, in_x1, 2453, fc=C_CONT_FILL, ec=C_CONT_BORDER, lw=1.35, r=56, z=3)
+in_x0 = LEFT_PAD + 3044
+in_x1 = LEFT_PAD + 3798
+add_rbox(in_x0, 962, in_x1, 2468, fc=C_CONT_FILL, ec=C_CONT_BORDER, lw=1.35, r=52, z=3)
 
-# Five style-matched draw.io component boxes (470 x 146 px, Bottom -> Top)
-bx0 = LEFT_PAD + 3136
-bx1 = LEFT_PAD + 3606
-bx_mid = (bx0 + bx1) / 2
+bx0 = LEFT_PAD + 3110
+bx1 = LEFT_PAD + 3626
+bx_mid = (bx0 + bx1) / 2.0
 
-# 1) NVMe SSD
-ssd_y0, ssd_y1 = 2192, 2338
-add_rbox(bx0, ssd_y0, bx1, ssd_y1, fc=C_VOCAB_FILL, ec=C_VOCAB_BORDER, lw=1.4, r=16, z=4)
+# (a) HBM Block Cache with 4-KiB slot capsule echoing Qwen's Expanded Residual capsule
+hc_y0, hc_y1 = 1044, 1236
+add_rbox(bx0, hc_y0, bx1, hc_y1, fc=C_QSA_FILL, ec=C_STROKE, lw=1.4, r=18, z=4)
+tray_x0, tray_x1 = bx0 + 56, bx1 - 56
+tray_y0, tray_y1 = 1148, 1212
+add_rbox(tray_x0, tray_y0, tray_x1, tray_y1, fc="#FFFFFF", ec=C_CONT_BORDER, lw=1.2, r=12, z=4.5)
+n_sq = 5
+sq_sz = 34
+span = tray_x1 - tray_x0 - 64
+for i in range(n_sq):
+    sx = tray_x0 + 32 + i * (span - sq_sz) / (n_sq - 1)
+    sy = (tray_y0 + tray_y1 - sq_sz) / 2.0
+    sfc = C_GR_WRITE_FILL if i == n_sq - 1 else "#E8EFDF"
+    sls = (0, (3, 2)) if i == n_sq - 1 else "-"
+    add_rbox(sx, sy, sx + sq_sz, sy + sq_sz, fc=sfc, ec=C_STROKE, lw=1.25, ls=sls, r=5, z=5)
 
-# 2) Lookahead Adapter
-la_y0, la_y1 = 1914, 2060
-add_rbox(bx0, la_y0, bx1, la_y1, fc=C_MTP_FILL, ec=C_STROKE, lw=1.4, r=16, z=4)
-
-# 3) HBM K_I Index
-idx_y0, idx_y1 = 1636, 1782
-add_rbox(bx0, idx_y0, bx1, idx_y1, fc=C_GR_READ_FILL, ec=C_STROKE, lw=1.4, r=16, z=4)
-
-# 4) Async io_uring
-io_y0, io_y1 = 1358, 1504
+# (b) Async io_uring
+io_y0, io_y1 = 1352, 1488
 add_rbox(bx0, io_y0, bx1, io_y1, fc=C_GR_WRITE_FILL, ec=C_GR_WRITE_BORDER, lw=1.4, r=16, z=4)
 
-# 5) HBM Block Cache
-hc_y0, hc_y1 = 1080, 1226
-add_rbox(bx0, hc_y0, bx1, hc_y1, fc=C_QSA_FILL, ec=C_STROKE, lw=1.4, r=16, z=4)
+# (c) HBM Block Index with compact 1/32 directory cells bar
+idx_y0, idx_y1 = 1604, 1784
+add_rbox(bx0, idx_y0, bx1, idx_y1, fc=C_GR_READ_FILL, ec=C_STROKE, lw=1.4, r=18, z=4)
+ix0, ix1 = bx0 + 76, bx1 - 76
+iy0, iy1 = 1706, 1758
+add_rbox(ix0, iy0, ix1, iy1, fc="#FFFFFF", ec=C_CONT_BORDER, lw=1.2, r=10, z=4.5)
+n_ticks = 10
+for t in range(1, n_ticks):
+    tx = ix0 + t * (ix1 - ix0) / n_ticks
+    ax.plot([tx, tx], [iy0 + 8, iy1 - 8], color=C_CONT_BORDER, linewidth=1.05, zorder=5)
 
-# 3. Orthogonal Arrows (100% 90-deg straight segments, #2F3742, lw=1.4)
+# (d) Lookahead Adapter
+la_y0, la_y1 = 1919, 2055
+add_rbox(bx0, la_y0, bx1, la_y1, fc=C_MTP_FILL, ec=C_STROKE, lw=1.4, r=16, z=4)
+
+# PCIe 4.0 hardware tier divider
+div_y = 2124
+gap_half = 74
+ax.plot([bx0 - 18, bx_mid - gap_half], [div_y, div_y],
+        color=C_DASH_BORDER, linewidth=1.25, linestyle=(0, (5, 4)), zorder=3.5)
+ax.plot([bx_mid + gap_half, bx1 + 18], [div_y, div_y],
+        color=C_DASH_BORDER, linewidth=1.25, linestyle=(0, (5, 4)), zorder=3.5)
+
+# (e) NVMe SSD as draw.io 2D storage cylinder
+cyl_top, cyl_bot = 2198, 2384
+draw_cylinder(bx0 + 18, cyl_top, bx1 - 18, cyl_bot, ry=24, z=4)
+
+# 3. Orthogonal Arrows
 ortho_arrow([(bx_mid, la_y0), (bx_mid, idx_y1)])
 ortho_arrow([(bx_mid, idx_y0), (bx_mid, io_y1)])
 ortho_arrow([(bx_mid, io_y0), (bx_mid, hc_y1)])
 
-# NVMe SSD -> Async io_uring via clean right orthogonal channel
-rx = LEFT_PAD + 3691
-ortho_arrow([(bx1, 2265), (rx, 2265), (rx, 1431), (bx1, 1431)])
+rx = LEFT_PAD + 3714
+ortho_arrow([(bx1 - 18, 2300), (rx, 2300), (rx, 1420), (bx1, 1420)])
 
-# Tap official pre-MoE box bottom border (2271, 1925) -> y=1987 corridor -> Lookahead Adapter
 tap_x = LEFT_PAD + 2271
-tap_y0 = 1925
-corr_y = 1987
-ortho_arrow([(tap_x, tap_y0), (tap_x, corr_y), (bx0, corr_y)])
-
-# Return Prefetched KV from HBM Block Cache -> right edge of official Qwen Sparse Attn (2668, 1153)
-ret_y = 1153
-ret_x_end = LEFT_PAD + 2668
-ortho_arrow([(bx0, ret_y), (ret_x_end, ret_y)])
+ortho_arrow([(tap_x, 1925), (tap_x, 1987), (bx0, 1987)])
+ortho_arrow([(bx0, 1153), (LEFT_PAD + 2668, 1153)])
 
 overlay_png = os.path.join(BUILD_DIR, "_arch_vector_overlay.png")
 fig.savefig(overlay_png, dpi=dpi, transparent=True)
 plt.close(fig)
 
-# Lossless 1:1 pixel composite onto pure white RGBA canvas + exact PIL Helvetica.ttc typography
+# Lossless 1:1 pixel composite onto pure white RGBA canvas + PIL Helvetica typography
 canvas = Image.new("RGBA", (W, H), (255, 255, 255, 255))
 canvas.paste(base_img, (LEFT_PAD, 0))
 
@@ -154,18 +199,20 @@ if overlay.size != (W, H):
 canvas = Image.alpha_composite(canvas, overlay)
 
 draw = ImageDraw.Draw(canvas)
-f_box = ImageFont.truetype(HELVETICA_TTC, 45, index=0)     # Helvetica Regular (~33 px cap-height)
-f_sub = ImageFont.truetype(HELVETICA_TTC, 32, index=0)     # Subscript 'I'
-f_hdr = ImageFont.truetype(HELVETICA_TTC, 32, index=1)     # Helvetica Bold (~23 px cap-height)
-f_stack = ImageFont.truetype(HELVETICA_TTC, 48, index=0)   # Helvetica Regular (~35 px cap-height)
+f_box = load_font(44, bold=False)
+f_hdr = load_font(32, bold=True)
+f_tag = load_font(26, bold=True)
+f_stack = load_font(48, bold=False)
 BLACK = (0, 0, 0, 255)
+TAG_GRAY = (100, 116, 132, 255)
 
-draw.text((bx_mid, 1153 - 6), "HBM Block Cache", fill=BLACK, font=f_box, anchor="mm")
-draw.text((bx_mid, 1431 - 6), "Async io_uring", fill=BLACK, font=f_box, anchor="mm")
-draw.text((bx_mid, 1709 - 6), "HBM Block Index", fill=BLACK, font=f_box, anchor="mm")
+draw.text((bx_mid, 1098 - 4), "HBM Block Cache", fill=BLACK, font=f_box, anchor="mm")
+draw.text((bx_mid, 1420 - 4), "Async io_uring", fill=BLACK, font=f_box, anchor="mm")
+draw.text((bx_mid, 1656 - 4), "HBM Block Index", fill=BLACK, font=f_box, anchor="mm")
+draw.text((bx_mid, 1987 - 4), "Lookahead Adapter", fill=BLACK, font=f_box, anchor="mm")
+draw.text((bx_mid, 2304 - 4), "NVMe SSD", fill=BLACK, font=f_box, anchor="mm")
 
-draw.text((bx_mid, 1987 - 6), "Lookahead Adapter", fill=BLACK, font=f_box, anchor="mm")
-draw.text((bx_mid, 2265 - 6), "NVMe SSD", fill=BLACK, font=f_box, anchor="mm")
+draw.text((bx_mid, div_y - 2), "PCIe 4.0", fill=TAG_GRAY, font=f_tag, anchor="mm")
 
 draw.text((cx1 - 4, cy0 - 38), "MFlashKV Sidecar", fill=BLACK, font=f_hdr, anchor="rs")
 draw.text((lx_out - 20, (y_gdn_l3 + y_qsa_l) / 2.0 - 4), "m = 3", fill=BLACK, font=f_stack, anchor="rm")
