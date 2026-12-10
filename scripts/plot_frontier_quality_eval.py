@@ -315,49 +315,26 @@ def build_fig3_swebench():
 
     def sub_pass_pct(by_id, ids):
         sub = [k for k in ids if by_id[k].get("diff_bytes", 0) > 0]
-        return 100.0 * sum(1 for k in sub if by_id[k]["resolved"]) / len(sub), sum(1 for k in sub if by_id[k]["resolved"]), len(sub)
-
-    h_all_p, h_all_ok, h_all_n = sub_pass_pct(hbm_by_id, all_ids)
-    m_all_p, m_all_ok, m_all_n = sub_pass_pct(mf_by_id, all_ids)
-    h_dj_p, _, _ = sub_pass_pct(hbm_by_id, django_ids)
-    m_dj_p, _, _ = sub_pass_pct(mf_by_id, django_ids)
-    h_sy_p, _, _ = sub_pass_pct(hbm_by_id, sympy_ids)
-    m_sy_p, _, _ = sub_pass_pct(mf_by_id, sympy_ids)
+        return 100.0 * sum(1 for k in sub if by_id[k]["resolved"]) / len(sub)
 
     vals_hbm = [
-        h_all_p,
-        h_dj_p,
-        h_sy_p,
+        sub_pass_pct(hbm_by_id, all_ids),
+        sub_pass_pct(hbm_by_id, django_ids),
+        sub_pass_pct(hbm_by_id, sympy_ids),
         100.0 * sum(1 for k in all_ids if hbm_by_id[k]["exit_status"] != "RepeatedFormatError") / len(all_ids),
     ]
     vals_mf = [
-        m_all_p,
-        m_dj_p,
-        m_sy_p,
+        sub_pass_pct(mf_by_id, all_ids),
+        sub_pass_pct(mf_by_id, django_ids),
+        sub_pass_pct(mf_by_id, sympy_ids),
         100.0 * sum(1 for k in all_ids if mf_by_id[k]["exit_status"] != "RepeatedFormatError") / len(all_ids),
     ]
 
-    both_patch = [k for k in all_ids if diff_files(hbm_by_id[k].get("diff")) and diff_files(mf_by_id[k].get("diff"))]
-    both_res = [k for k in all_ids if hbm_by_id[k]["resolved"] and mf_by_id[k]["resolved"]]
-    pct_target_ov = 100.0 * sum(1 for k in both_patch if diff_files(hbm_by_id[k]["diff"]) & diff_files(mf_by_id[k]["diff"])) / len(both_patch)
-    pct_same_files = 100.0 * sum(1 for k in both_res if diff_files(hbm_by_id[k]["diff"]) == diff_files(mf_by_id[k]["diff"])) / len(both_res)
-    pct_patch_sim = 100.0 * statistics.median(
-        difflib.SequenceMatcher(None, hbm_by_id[k]["diff"].strip(), mf_by_id[k]["diff"].strip()).ratio()
-        for k in both_res
-    )
-    pct_turn_align = 100.0 * sum(1 for k in all_ids if abs(hbm_by_id[k]["assistant_turns"] - mf_by_id[k]["assistant_turns"]) <= 3) / len(all_ids)
+    fig, ax1 = plt.subplots(1, 1, figsize=(6.4, 4.45))
+    fig.subplots_adjust(top=0.87, bottom=0.15, left=0.11, right=0.97)
 
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(10.6, 4.85))
-    fig.subplots_adjust(top=0.86, bottom=0.17, left=0.068, right=0.98, wspace=0.23)
-
-    # ---- Panel (a): SWE-bench Verified Patch Quality (Submitted) ----
     despine(ax1)
-    cats1 = [
-        f"All Submitted\n({h_all_ok}/{h_all_n} vs {m_all_ok}/{m_all_n})",
-        "django\n(Submitted)",
-        "sympy\n(Submitted)",
-        "Valid Format\n(N = 100)",
-    ]
+    cats1 = ["All Submitted", "django", "sympy", "Valid Format"]
     gx1 = np.arange(len(cats1))
     bw = 0.35
     ax1.bar(gx1 - bw / 2, vals_hbm, width=bw, color=C_SLATE, edgecolor="none",
@@ -367,44 +344,18 @@ def build_fig3_swebench():
 
     for i in range(len(cats1)):
         ax1.text(gx1[i] - bw / 2, vals_hbm[i] + 1.8, f"{vals_hbm[i]:.1f}",
-                 ha="center", va="bottom", fontsize=8.0, fontweight="bold", color="#475569")
+                 ha="center", va="bottom", fontsize=8.3, fontweight="bold", color="#475569")
         ax1.text(gx1[i] + bw / 2, vals_mf[i] + 1.8, f"{vals_mf[i]:.1f}",
-                 ha="center", va="bottom", fontsize=8.0, fontweight="bold", color=C_OURS)
+                 ha="center", va="bottom", fontsize=8.3, fontweight="bold", color=C_OURS)
 
     ax1.set_ylim(0, 122)
     ax1.set_xticks(gx1)
-    ax1.set_xticklabels(cats1, fontsize=8.0)
+    ax1.set_xticklabels(cats1, fontsize=8.6)
     ax1.set_yticks([0, 20, 40, 60, 80, 100])
     ax1.grid(True, axis="y", linestyle="--", linewidth=0.55, color=C_GRID, alpha=0.9)
     ax1.set_ylabel("Pass / Compliance Rate (%)")
-    ax1.legend(loc="upper left", frameon=False, fontsize=8.0)
-    ax1.set_title("(a) SWE-bench Verified Patch Quality (Submitted)", loc="left", pad=11)
-
-    # ---- Panel (b): Cross-Backend Patch & Trajectory Consistency ----
-    despine(ax2)
-    cats2 = [
-        f"Target File\nOverlap ({len(both_patch)}/{len(both_patch)})",
-        f"Exact Same\nFile Set ({int(round(pct_same_files * len(both_res) / 100))}/{len(both_res)})",
-        "Median Patch\nSim (N = 55)",
-        "Turn Diff <= ±3\n(N = 100)",
-    ]
-    vals2 = [pct_target_ov, pct_same_files, pct_patch_sim, pct_turn_align]
-    gx2 = np.arange(len(cats2))
-    ax2.bar(gx2, vals2, width=0.48, color=C_OURS, edgecolor="none",
-            label="1× 5090 MFlashKV vs. 2× 5090 Pure HBM", zorder=4)
-
-    for i, v in enumerate(vals2):
-        ax2.text(gx2[i], v + 2.0, f"{v:.1f}%",
-                 ha="center", va="bottom", fontsize=8.3, fontweight="bold", color=C_OURS)
-
-    ax2.set_ylim(0, 120)
-    ax2.set_xticks(gx2)
-    ax2.set_xticklabels(cats2, fontsize=8.1)
-    ax2.set_yticks([0, 20, 40, 60, 80, 100])
-    ax2.grid(True, axis="y", linestyle="--", linewidth=0.55, color=C_GRID, alpha=0.9)
-    ax2.set_ylabel("Cross-Backend Agreement (%)")
-    ax2.legend(loc="upper right", frameon=False, fontsize=8.0)
-    ax2.set_title("(b) Cross-Backend Patch & Trajectory Alignment", loc="left", pad=11)
+    ax1.legend(loc="upper left", frameon=False, fontsize=8.2)
+    ax1.set_title("SWE-bench Verified Patch Quality (Submitted)", loc="left", pad=11)
 
     save_fig(fig, "fig_frontier_quality_eval")
 
