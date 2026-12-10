@@ -10,7 +10,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-ART_DIR = "/Users/saladday/.gemini/antigravity/brain/2ddee10d-5ae2-4da9-80c8-94622d4f42ca"
+ART_DIR = os.environ.get("ART_DIR", "")
 
 with open(os.path.join(REPO_ROOT, "results", "attention_profile_m3.json"), "r") as f:
     attn_prof = json.load(f)
@@ -54,77 +54,91 @@ def despine(ax):
 def save_fig(fig, stem):
     os.makedirs(os.path.join(REPO_ROOT, "figures"), exist_ok=True)
     os.makedirs(os.path.join(REPO_ROOT, "build", "pdf"), exist_ok=True)
-    for out_path in (
+    out_targets = [
         os.path.join(REPO_ROOT, "figures", f"{stem}.png"),
         os.path.join(REPO_ROOT, "build", "pdf", f"{stem}.pdf"),
-        os.path.join(ART_DIR, f"{stem}.png"),
-    ):
+    ]
+    if ART_DIR:
+        os.makedirs(ART_DIR, exist_ok=True)
+        out_targets.append(os.path.join(ART_DIR, f"{stem}.png"))
+    for out_path in out_targets:
         fig.savefig(out_path, bbox_inches="tight", pad_inches=0.22)
         print("Saved", out_path)
     plt.close(fig)
 
 
 # ==============================================================================
-# Figure 1 (Point 1): Rank-wise Head-vs-Tail Mass & Real L19 2D QSA Attention Map
+# Figure 1 (Point 1): Tiered Attention Weight Share & Real L19 2D QSA Map
 # ==============================================================================
 def build_fig1_attention():
     rp = attn_prof["rank_profile"]
     summ = attn_prof["summary"]
-    ranks = np.arange(1, 513)
-    cum_mass = np.array(rp["mean_cum_mass_512"], dtype=np.float64)
-    bins = rp["binned_16"]
-    bin_x = np.array([b["rank_mid"] for b in bins], dtype=np.float64)
-    bin_dist = np.array([b["hit_dist_pct"] for b in bins], dtype=np.float64)
-    bin_zero = np.array([b["hit_zero_pct"] for b in bins], dtype=np.float64)
+    w_512 = np.array(rp["mean_w_norm_512"], dtype=np.float64)
+    hd_512 = np.array(rp["mean_hit_dist_512"], dtype=np.float64) / 100.0
+
+    tiers = [
+        ("Top 1–32", 0, 32),
+        ("33–128", 32, 128),
+        ("129–256", 128, 256),
+        ("257–384", 256, 384),
+        ("385–512", 384, 512),
+    ]
+    tier_labels = [t[0] for t in tiers]
+    rec_mass = np.array([float((w_512[s:e] * hd_512[s:e]).sum()) for _, s, e in tiers])
+    tot_mass = np.array([float(w_512[s:e].sum()) for _, s, e in tiers])
+    miss_mass = np.maximum(0.0, tot_mass - rec_mass)
+    blk_hit_pct = np.array([float(hd_512[s:e].mean() * 100.0) for _, s, e in tiers])
 
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(10.6, 4.85))
     fig.subplots_adjust(top=0.86, bottom=0.17, left=0.068, right=0.98, wspace=0.24)
 
-    # ---- Panel (a): Top-512 Rank Profile ----
+    # ---- Panel (a): Stacked Weight Share by Importance Rank Tier ----
     despine(ax1)
-    ax1.axvspan(375, 512, color="#F8FAFC", zorder=1)
-    ax1.axvline(375, color=C_SLATE, linestyle="--", linewidth=1.0, zorder=2)
-    tail_mass = 100.0 - float(cum_mass[374])
+    gx = np.arange(len(tiers))
+    bw = 0.52
+
+    ax1.bar(
+        gx, rec_mass, width=bw, color=C_OURS, edgecolor="none",
+        label=f"Recalled Core ({summ['rec512_dist_pct']:.1f}% blk)", zorder=4
+    )
+    ax1.bar(
+        gx, miss_mass, bottom=rec_mass, width=bw, color="#F59E0B", alpha=0.85, edgecolor="none",
+        label=f"Unmatched Tail ({100.0 - summ['rec512_dist_pct']:.1f}% blk)", zorder=4
+    )
+
+    for i in range(len(tiers)):
+        top_y = tot_mass[i]
+        ax1.text(
+            gx[i], top_y + 4.9, f"{top_y:.1f}%",
+            ha="center", va="bottom", fontsize=8.3, fontweight="bold", color="#111827", zorder=6
+        )
+        ax1.text(
+            gx[i], top_y + 1.3, f"({blk_hit_pct[i]:.1f}% hit)",
+            ha="center", va="bottom", fontsize=7.4, fontweight="bold",
+            color=C_OURS if i < 2 else "#64748B", zorder=6
+        )
+
+    # Clean summary box in open upper-right space above the short tail bars
     ax1.text(
-        443, 12.0, f"Long-Tail Zone\n({tail_mass:.1f}% mass)",
-        ha="center", va="bottom", fontsize=7.8, color="#475569", fontweight="bold", zorder=6
+        0.97, 0.73,
+        f"Total Softmax Weight Retained: {summ['mass_ret_dist_pct']:.1f}%\n"
+        f"(vs. Zero-Shot without Adapter: {summ['mass_ret_zero_pct']:.1f}%)",
+        transform=ax1.transAxes, ha="right", va="top",
+        fontsize=7.85, color="#1E293B", linespacing=1.45,
+        bbox=dict(boxstyle="round,pad=0.45", facecolor="#F8FAFC", edgecolor="#CBD5E1", linewidth=0.8),
+        zorder=6
     )
 
-    ax1.plot(
-        ranks, cum_mass, color=C_HBM, linestyle="-.", linewidth=2.1,
-        label="Cumulative Softmax Mass (%)", zorder=4
-    )
-    ax1.plot(
-        bin_x, bin_dist, color=C_OURS, linestyle="-", marker="D", markersize=4.3, linewidth=2.4,
-        label=f"Distilled m=3 ({summ['rec512_dist_pct']:.1f}% blk / {summ['mass_ret_dist_pct']:.1f}% mass)",
-        zorder=5
-    )
-    ax1.plot(
-        bin_x, bin_zero, color=C_DARK, linestyle="--", marker="v", markersize=4.1, linewidth=1.8,
-        label=f"Zero-Shot m=3 ({summ['rec512_zero_pct']:.1f}% blk / {summ['mass_ret_zero_pct']:.1f}% mass)",
-        zorder=3
-    )
-
-    # Mark Top-32 / Top-128 anchors cleanly without crossing Zero-Shot curve
-    ax1.scatter([32], [cum_mass[31]], color=C_HBM, s=28, zorder=6)
-    ax1.annotate(
-        f"Top-32: {cum_mass[31]:.1f}% mass",
-        xy=(32, cum_mass[31]), xytext=(68, 54.0),
-        arrowprops=dict(arrowstyle="->", color=C_HBM, lw=1.0, shrinkA=2, shrinkB=3),
-        fontsize=7.9, color="#B45309", fontweight="bold", zorder=6
-    )
-    ax1.scatter([16], [bin_dist[0]], color=C_OURS, s=28, zorder=6)
-    ax1.text(28, bin_dist[0] + 2.2, f"{bin_dist[0]:.1f}%", fontsize=7.9, color=C_OURS, fontweight="bold")
-
-    ax1.set_xlim(1, 515)
-    ax1.set_ylim(0, 109)
-    ax1.set_xticks([1, 128, 256, 375, 512])
-    ax1.set_yticks([0, 20, 40, 60, 80, 100])
-    ax1.grid(True, linestyle="--", linewidth=0.55, color=C_GRID, alpha=0.9)
-    ax1.set_xlabel("Oracle Top-512 Block Rank (Sorted by Softmax Weight)")
-    ax1.set_ylabel("Cumulative Mass / Block Recall (%)")
-    ax1.legend(loc="lower left", bbox_to_anchor=(0.01, 0.02), frameon=False, fontsize=7.85)
-    ax1.set_title("(a) Head Core Retention vs. Long-Tail Drift (m = 3)", loc="left", pad=11)
+    ax1.set_xlim(-0.55, len(tiers) - 0.45)
+    ax1.set_ylim(0, 84)
+    ax1.set_xticks(gx)
+    ax1.set_xticklabels(tier_labels)
+    ax1.set_yticks([0, 20, 40, 60, 80])
+    ax1.grid(True, axis="y", linestyle="--", linewidth=0.55, color=C_GRID, alpha=0.9, zorder=1)
+    ax1.set_xlabel("Oracle Top-512 Blocks Ranked by Attention Weight")
+    ax1.set_ylabel("Share of Top-512 Attention Weight (%)")
+    ax1.legend(loc="upper right", bbox_to_anchor=(0.985, 0.985), frameon=False, fontsize=7.9)
+    ax1.set_title("(a) Attention Weight by Block Rank Tier (m = 3)", loc="left", pad=11)
 
     # ---- Panel (b): Real L19 2D QSA Sparse Attention Map ----
     despine(ax2)
@@ -299,16 +313,27 @@ def build_fig3_swebench():
     django_ids = [k for k in all_ids if hbm_by_id[k]["repo"] == "django/django"]
     sympy_ids = [k for k in all_ids if hbm_by_id[k]["repo"] == "sympy/sympy"]
 
+    def sub_pass_pct(by_id, ids):
+        sub = [k for k in ids if by_id[k].get("diff_bytes", 0) > 0]
+        return 100.0 * sum(1 for k in sub if by_id[k]["resolved"]) / len(sub), sum(1 for k in sub if by_id[k]["resolved"]), len(sub)
+
+    h_all_p, h_all_ok, h_all_n = sub_pass_pct(hbm_by_id, all_ids)
+    m_all_p, m_all_ok, m_all_n = sub_pass_pct(mf_by_id, all_ids)
+    h_dj_p, _, _ = sub_pass_pct(hbm_by_id, django_ids)
+    m_dj_p, _, _ = sub_pass_pct(mf_by_id, django_ids)
+    h_sy_p, _, _ = sub_pass_pct(hbm_by_id, sympy_ids)
+    m_sy_p, _, _ = sub_pass_pct(mf_by_id, sympy_ids)
+
     vals_hbm = [
-        100.0 * sum(1 for k in all_ids if hbm_by_id[k]["resolved"]) / len(all_ids),
-        100.0 * sum(1 for k in django_ids if hbm_by_id[k]["resolved"]) / len(django_ids),
-        100.0 * sum(1 for k in sympy_ids if hbm_by_id[k]["resolved"]) / len(sympy_ids),
+        h_all_p,
+        h_dj_p,
+        h_sy_p,
         100.0 * sum(1 for k in all_ids if hbm_by_id[k]["exit_status"] != "RepeatedFormatError") / len(all_ids),
     ]
     vals_mf = [
-        100.0 * sum(1 for k in all_ids if mf_by_id[k]["resolved"]) / len(all_ids),
-        100.0 * sum(1 for k in django_ids if mf_by_id[k]["resolved"]) / len(django_ids),
-        100.0 * sum(1 for k in sympy_ids if mf_by_id[k]["resolved"]) / len(sympy_ids),
+        m_all_p,
+        m_dj_p,
+        m_sy_p,
         100.0 * sum(1 for k in all_ids if mf_by_id[k]["exit_status"] != "RepeatedFormatError") / len(all_ids),
     ]
 
@@ -325,9 +350,14 @@ def build_fig3_swebench():
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(10.6, 4.85))
     fig.subplots_adjust(top=0.86, bottom=0.17, left=0.068, right=0.98, wspace=0.23)
 
-    # ---- Panel (a): SWE-bench Verified Resolution Parity (N = 100) ----
+    # ---- Panel (a): SWE-bench Verified Patch Quality (Submitted) ----
     despine(ax1)
-    cats1 = ["All Tasks\n(N = 100)", "django\n(N = 65)", "sympy\n(N = 28)", "Valid Format\n(N = 100)"]
+    cats1 = [
+        f"All Submitted\n({h_all_ok}/{h_all_n} vs {m_all_ok}/{m_all_n})",
+        "django\n(Submitted)",
+        "sympy\n(Submitted)",
+        "Valid Format\n(N = 100)",
+    ]
     gx1 = np.arange(len(cats1))
     bw = 0.35
     ax1.bar(gx1 - bw / 2, vals_hbm, width=bw, color=C_SLATE, edgecolor="none",
@@ -341,15 +371,14 @@ def build_fig3_swebench():
         ax1.text(gx1[i] + bw / 2, vals_mf[i] + 1.8, f"{vals_mf[i]:.1f}",
                  ha="center", va="bottom", fontsize=8.0, fontweight="bold", color=C_OURS)
 
-    ax1.text(0.0, 77.5, "McNemar p = 0.38", ha="center", va="bottom", fontsize=7.8, color="#475569")
-    ax1.set_ylim(0, 120)
+    ax1.set_ylim(0, 122)
     ax1.set_xticks(gx1)
-    ax1.set_xticklabels(cats1, fontsize=8.2)
+    ax1.set_xticklabels(cats1, fontsize=8.0)
     ax1.set_yticks([0, 20, 40, 60, 80, 100])
     ax1.grid(True, axis="y", linestyle="--", linewidth=0.55, color=C_GRID, alpha=0.9)
     ax1.set_ylabel("Pass / Compliance Rate (%)")
     ax1.legend(loc="upper left", frameon=False, fontsize=8.0)
-    ax1.set_title("(a) SWE-bench Verified Resolution Parity (N = 100)", loc="left", pad=11)
+    ax1.set_title("(a) SWE-bench Verified Patch Quality (Submitted)", loc="left", pad=11)
 
     # ---- Panel (b): Cross-Backend Patch & Trajectory Consistency ----
     despine(ax2)
