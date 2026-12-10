@@ -1,8 +1,5 @@
-import difflib
 import json
 import os
-import re
-import statistics
 
 import matplotlib
 matplotlib.use("Agg")
@@ -10,7 +7,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-ART_DIR = os.environ.get("ART_DIR", "")
+ART_DIR = os.environ.get("MFLASHKV_ART_DIR", "")
 
 with open(os.path.join(REPO_ROOT, "results", "attention_profile_m3.json"), "r") as f:
     attn_prof = json.load(f)
