@@ -2,10 +2,13 @@ NVCC ?= nvcc
 NVCC_ARCH ?= -arch=native
 PYTHON ?= python3
 
-all: build/libmflashkv_qwen4.so build/libmflashkv_qwen4_server.so build/nvme_io_uring_bench
+all: build/libmflashkv_qwen4.so build/libmflashkv_qwen4_server.so build/libmflash_unified.so build/nvme_io_uring_bench
 
 build:
 	mkdir -p build
+
+build/libmflash_unified.so: src/mflash_unified_core.cu src/mflash_unified.h src/unified/dram_eviction_policy.hpp src/unified/int4_sector_pairer.hpp src/unified/pt_delta_builder.hpp src/unified/uva_kernels.cuh | build
+	$(NVCC) -O3 -std=c++17 -shared -Xcompiler -fPIC $(NVCC_ARCH) $< -o $@ -lpthread
 
 build/libmflashkv_qwen4.so: src/mflashkv_qwen4_cg.cu | build
 	$(NVCC) -O3 -std=c++17 -shared -Xcompiler -fPIC $(NVCC_ARCH) $< -o $@ -lpthread

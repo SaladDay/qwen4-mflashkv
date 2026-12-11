@@ -56,7 +56,7 @@ Measured end-to-end inside SGLang on `1× RTX 5090 (32 GB)` + `1× Intel D5-P553
 </p>
 
 > [!NOTE]
-> Benchmarks isolate lossless KV offload by disabling orthogonal speculative drafting (`MTP` / `DFlash`) and 4-bit weight quantization. Cold 1M single-stream prefill takes ~22.9 min (`1,373 s`, vs **4.45 s** NVMe reload), and extreme small-context concurrency (`16K×64`, `874 tok/s`) saturates a single PCIe 4.0 ×4 NVMe drive (`2.65 GB/s`). Strict bit-exact (`--exact`, `δ = 0`) mode is under active optimization for the next release.
+> Benchmarks isolate near-lossless FP8 KV offload by disabling orthogonal speculative drafting (`MTP` / `DFlash`) and 4-bit weight quantization. Cold 1M single-stream prefill takes ~22.9 min (`1,373 s`, vs **4.45 s** NVMe reload), and extreme small-context concurrency (`16K×64`, `874 tok/s`) saturates a single PCIe 4.0 ×4 NVMe drive (`2.65 GB/s`). Strict bit-exact (`--exact`, Layer-L exact fill) mode is under active optimization for the next release.
 
 ## Quick Start
 

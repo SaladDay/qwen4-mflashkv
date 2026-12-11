@@ -259,7 +259,7 @@ def make_post1():
     ax_bot.text(x_o[-1], v_o[-1] - 0.9, "28.9 GiB", fontsize=8.3, fontweight="bold", color=C_OURS, ha="right", va="top")
 
     ax_bot.set_xticks([16, 248, 512, 768, 1024])
-    ax_bot.set_xticklabels(["16K", "248K", "512K", "768K", "1.05M"])
+    ax_bot.set_xticklabels(["16K", "248K", "512K", "768K", "1M"])
     ax_bot.grid(True, linestyle="--", linewidth=0.55, color=C_GRID, alpha=0.9)
     ax_bot.set_xlabel("Context Length (Tokens, bs = 1)")
     ax_bot.set_ylabel("VRAM (GiB)")
@@ -270,7 +270,7 @@ def make_post1():
 # 3) 7x7 Lower-Triangular Context x Batch Throughput Matrix (for 2/)
 def make_post2():
     ctx_list = [16384, 32768, 65536, 131072, 262144, 524288, 1048064]
-    ctx_labels = ["16K", "32K", "64K", "128K", "256K", "512K", "1.05M"]
+    ctx_labels = ["16K", "32K", "64K", "128K", "256K", "512K", "1M"]
     bs_list = [1, 2, 4, 8, 16, 32, 64]
 
     lookup = {}
@@ -442,7 +442,7 @@ def make_fig2():
         xlim=(0, 1085),
         ylim=(0, 188),
         xticks=[16, 248, 512, 768, 1024],
-        xticklabels=["16K", "248K", "512K", "768K", "1.05M"],
+        xticklabels=["16K", "248K", "512K", "768K", "1M"],
         top_ticks=[16, 248.32, 512, 768, 1023.5],
         top_labels=["0.17", "2.54", "5.37", "8.05", "10.73"],
         xlabel="Context Length (bs = 1)",
@@ -547,7 +547,7 @@ def make_fig1():
         xlim=(0, 1085),
         ylim=(0, 188),
         xticks=[16, 248, 512, 768, 1024],
-        xticklabels=["16K", "248K", "512K", "768K", "1.05M"],
+        xticklabels=["16K", "248K", "512K", "768K", "1M"],
         top_ticks=[16, 248.32, 512, 768, 1023.5],
         top_labels=["0.17", "2.54", "5.37", "8.05", "10.73"],
         xlabel="Context Length (bs = 1)",
