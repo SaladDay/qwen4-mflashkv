@@ -42,6 +42,16 @@ public:
         return static_cast<uint32_t>(dirty_lidxs_.size());
     }
 
+    void rollback_to(uint32_t prev_count) {
+        while (dirty_lidxs_.size() > static_cast<size_t>(prev_count)) {
+            const int32_t lidx = dirty_lidxs_.back();
+            dirty_lidxs_.pop_back();
+            if (lidx >= 0 && static_cast<uint32_t>(lidx) < max_logical_blks_) {
+                dirty_mark_[static_cast<size_t>(lidx)] = 0U;
+            }
+        }
+    }
+
     bool has_room(uint32_t need = 1U) const {
         return dirty_lidxs_.size() + static_cast<size_t>(need) <= static_cast<size_t>(MFLASH_U_MAX_PT_DELTAS);
     }

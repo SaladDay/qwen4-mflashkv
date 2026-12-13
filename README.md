@@ -2,32 +2,57 @@
 
 Porting MiniMax's **MFlashKV** async NVMe KV offload and **3-layer Lookahead** prefetch onto frozen **Qwen4-35B-A3B** in **SGLang** (`Full Decode CUDA Graph`) on a single **32 GB RTX 5090**.
 
-![32K Concurrency and Single-Request 1M Scaling on 1x RTX 5090](figures/fig2_mflashkv_frontier_hero.png)
+![Single RTX 5090 + 8 GiB Host Cache + Local NVMe SSD vs Stock SGLang](figures/feishu_00_hero.png)
+
+## Unified `HBM L1 → DRAM L2 → NVMe SSD` Architecture
+
+On consumer GPUs without GPUDirect P2P (`dma_buf_supported = 0`), every SSD read already passes through host pinned memory over PCIe. Instead of separating execution modes or spending 20.48 GB+ on resident host tables, every request shares a single unified native-FP8 hierarchy (`src/mflash_unified.h`, `src/mflash_unified_core.cu`):
+
+- **L1 (GPU HBM Hot KV, up to 2.60 GiB) + Compact Index (`320 B/tok`)**: Retains newly generated 4-token blocks and hottest historical blocks on device alongside Qwen4's compact FP8 block index.
+- **L2 (Pinned Host DRAM, fixed 8.00 GiB budget)**: Allocates **7.50 GiB** for warm KV blocks (`2-bit CLOCK` + 2nd-hit admission) and **0.50 GiB** for Qwen4's 20.48 GB N-gram embedding table hot rows (**58% less pinned host RAM** than stock SGLang keeping the N-gram table alone in DRAM). GPU pulls L2 hits directly over PCIe Direct-UVA without CPU involvement.
+- **NVMe SSD (Full Persistent KV + 20.48 GB N-gram Table)**: Stores every 4-token FP8 block directly on 4 KiB flash sectors (`8-ring io_uring`, sector-sorted coalesced reads, 512 KiB deferred writes). `L - 3` Lookahead (`45 MiB` distilled adapter + `δ = 0.35` residency tie-breaking) overlaps SSD reads with Qwen4's `3× GDN + MoE` compute window inside a single CUDA Graph. When active KV fits in `L1` or `L1 + L2`, `CACHE_RESIDENT_L1` / `CACHE_RESIDENT_L1_L2` fast paths skip Lookahead and SSD handshakes automatically with `0.00 MB/step` disk reads.
+
+![Unified L1/L2/NVMe Cache Architecture Overview](figures/fig_unified_arch_overview.png)
 
 ## Highlights
 
-- **4.19M Live KV Tokens (42.9 GB) on 1× 32 GB GPU**: Expands single-card active KV capacity **16.9×** past the 2.54 GB pure-HBM wall (`248K` runtime cap) using one local PCIe 4.0 NVMe SSD, zero Host DRAM cache, and unmodified native FP8 weights + 8-bit KV.
-- **Higher Per-GPU Throughput than 2× 5090 TP = 2 Pure HBM**: Delivers **108.5 vs 74.3 tok/s/GPU** (**1.46×**) at **1M** single-stream context and **1,246 vs 925 tok/s/GPU** (**1.35×**) at `32K × 16`; scales to **1,245 / 1,150 / 936 tok/s** at `32K×48 / 64K×32 / 128K×16` and unlocks `256K×16` (**792 tok/s**), `512K×8` (**462 tok/s**), and `1M×4` (**189 tok/s**).
-- **308× Faster 1M Session Reload**: Persists 1M NVMe KV blocks alongside compact HBM index + Mamba state (`361 MiB` total metadata); cold-reloads into a fresh process with **4.45 s** TTFT (`110.3 tok/s` decode vs `1,373.2 s` cold prefill).
-- **Near-Lossless Attention & Coding Agent Parity**: A **45 MiB** (`m = 3`) sidecar distilled in **45 s** retains **96.7%** of Top-512 Softmax mass (**98.5%** hit rate on the Top-32 core blocks); on `SWE-bench Verified` (`mini-swe-agent v2.4.6`, 20 concurrent workers peaking at **781K** live single-GPU KV tokens and **99.48%** HBM cache hit rate), submitted-patch pass rate reaches **87.5%** vs **85.0%** on `2× 5090 TP = 2 Pure HBM`.
+- **8.39M Live KV Tokens (`85.9 GB`) on 1× 32 GB GPU**: Expands single-card active KV capacity **33.8×** past the `2.54 GB` pure-HBM wall (`248K` runtime cap) up to `256K × 32`, `512K × 16`, and `1M × 8` (`43 / 55` matrix grid points runnable without 4-bit KV quantization).
+- **Higher Per-GPU Throughput than `2× 5090 TP = 2` Pure HBM**: Delivers **1,859 vs 1,472 tok/s/GPU** at `32K × 32` (`806 tok/s` max `bs = 7` on pure `1× 5090`), scales up to `32K × 80` (**869 tok/s**, while `TP = 2` OOMs), and reaches **137.8 vs 74.3 tok/s/GPU** (**1.85×**) at **1M** single-stream decode.
+- **308× Faster 1M Session Reload**: Cold-reloads `10.73 GB` persisted 1M KV metadata (`361 MiB` HBM index + GDN state) into a fresh process in **0.50 s**, yielding **4.45 s** TTFT on follow-up turns vs **1,373 s** cold prefill.
+- **Near-Lossless Attention & Coding Agent Parity**: Across `960` decode evaluations, distilled `m = 3` captures **~97%** of Top-512 Softmax mass (**98.5%** hit rate on Top-32 core blocks); on `SWE-bench Verified` (`mini-swe-agent v2.4.6`, 20 concurrent workers peaking at **781K** live single-GPU KV tokens), submitted-patch pass rate is **87.5%** vs **85.0%** on `2× 5090 TP = 2` (`97.0% vs 98.0%` format compliance).
 
 ## Benchmark Summary
 
-Measured end-to-end inside SGLang on `1× RTX 5090 (32 GB)` + `1× Intel D5-P5530 PCIe 4.0 NVMe` (`results/fullcard_1m_sglang.json`, `results/fulloom_cells.json`, `results/tp2_5090_pure_hbm.json`, `results/persist_1m_reload.json`, `results/frontier_swebench_verified_100.json`):
+Measured end-to-end inside SGLang on `1× RTX 5090 (32 GB)` + `8.00 GiB` pinned host cache + `1× Intel D5-P5530 PCIe 4.0 NVMe`:
 
-| Workload | Pure HBM Baseline | MFlashKV + Lookahead (`1× 5090`) | Gain |
+| Workload | Baseline (`1×` / `2× TP=2` Pure HBM) | Unified MFlashKV (`1× 5090`) | Notes |
 | :--- | :--- | :--- | :--- |
-| <= 248K (In-VRAM `bs=1`) | Baseline (`1× 5090`) | 97%–104% parity (`0.0 ms` SSD stall) | Zero regression |
-| 32K Concurrency | 806 tok/s (max `bs=7`) | **1,245 tok/s @ `bs=48`** *(peak 1,246 @ `bs=16`)* | **6.86× batch / +54.5% tok/s** |
-| 64K Concurrency | 368 tok/s (max `bs=3`) | **1,150 tok/s @ `bs=32`** | **10.67× batch / 3.12× tok/s** |
-| 128K Concurrency | 158 tok/s (max `bs=1`) | **936 tok/s @ `bs=16`** | **16.0× batch / 5.92× tok/s** |
-| 256K×16 / 512K×8 / 1M×4 | OOM | **792 / 462 / 189 tok/s** *(42.9 GB KV)* | **Unlocked (4.19M live KV)** |
-| 1M Single Stream | OOM on 1× / **74.3 tok/s/GPU** (`2× TP=2`) | **108.5 tok/s** *(28.9 GiB VRAM, 4.45 s reload)* | **1.46× per-GPU / 308× reload** |
-| SWE-bench Verified (`Submitted`) | 85.0% (`2× 5090 TP=2`) | **87.5%** *(20 concurrent workers on 1× 5090)* | **781K live KV (99.48% hit)** |
+| `<= 248K` Single Stream | Baseline | **154.5 tok/s** (`16K`), **152.6 tok/s** (`256K`) | Fits in `L1 + L2` (`0.00 MB/step` SSD read) |
+| `32K × 32` (`10.74 GB` KV) | OOM (`1×`) / **1,472 tok/s/GPU** (`2× TP=2`) | **1,859 tok/s** (`L1 + L2` resident) | **6.86×** max batch vs `32K × 7` (`806 tok/s`) |
+| `32K × 64` / `32K × 80` | **2,179 tok/s/GPU** @ `bs=72` (`TP=2`, OOM @ `80`) | **1,075 / 869 tok/s** | Single-drive NVMe spill (`21.5–26.8 GB` KV) |
+| `16K × 64` / `128K × 32` | OOM (`1×`) | **1,479 / 680 tok/s** | `128K × 32` serves `42.9 GB` live KV |
+| `256K × 32` / `512K × 16` / `1M × 8` | OOM (`1×`) | **484 / 354 / 308 tok/s** | **85.9 GB** live KV (`8.39M` tokens) |
+| `1M × 1` Single Stream | OOM (`1×`) / **74.3 tok/s/GPU** (`2× TP=2`) | **137.8 tok/s** (**1.85×** per-GPU) | `4.45 s` cross-process reload (`308×`) |
+| `SWE-bench Verified` (`Submitted`) | **85.0%** (`2× 5090 TP=2`) | **87.5%** (`97.0%` valid format) | `20` workers (`781K` live KV, `99.48%` hit) |
 
-## Per-GPU Efficiency & Near-Lossless Verification
+![Context x Concurrency Throughput Matrix](figures/feishu_11_matrix_single.png)
 
-![Per-GPU Throughput Comparison Against 2x 5090 TP=2 Pure HBM](figures/fig_tp2_per_gpu_efficiency.png)
+![Per-GPU Throughput Efficiency vs 2x RTX 5090 TP=2](figures/feishu_12_tp2_single.png)
+
+## DRAM Cache Budget Ablation (`0–8 GiB` L2)
+
+Sweeping L2 DRAM KV budget across `0, 1, 2, 4, 8 GiB` (`512 MiB` N-gram cache, `δ = 0.35`, `results/dram_budget_ablation.json`, `20 / 20 OK`, zero timeouts) isolates the role of each layer: **SSD provides capacity (`0 GiB` works without OOM), DRAM sets read traffic and throughput, and Lookahead hides SSD latency below disk saturation**:
+
+![DRAM L2 Cache Budget Ablation](figures/feishu_dram_ablation.png)
+
+| Workload | Metric | `0 GiB` | `1 GiB` | `2 GiB` | `4 GiB` | `8 GiB` |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: |
+| `32K × 32` (`10.74 GB`) | `m = 3` (`tok/s` / `MB/step`) | `1,110.1` / `13.17` | `1,271.5` / `9.86` | `1,333.2` / `7.79` | `1,510.7` / `3.77` | `1,842.6` / `0.00` |
+| `32K × 32` (`10.74 GB`) | `m = 0` (`tok/s` / `MB/step`) | `1,065.8` / `7.93` | `1,133.8` / `6.18` | `1,168.9` / `5.05` | `1,263.0` / `2.66` | `1,856.3` / `0.00` |
+| `32K × 64` (`21.47 GB`) | `m = 3` (`tok/s` / `MB/step`) | `453.5` / `136.78` | `626.3` / `91.59` | `860.1` / `47.96` | `999.5` / `35.26` | `1,148.4` / `21.67` |
+| `32K × 64` (`21.47 GB`) | `m = 0` (`tok/s` / `MB/step`) | `593.7` / `83.28` | `789.3` / `49.44` | `949.5` / `30.50` | `1,012.8` / `23.75` | `1,112.6` / `14.19` |
+
+## Near-Lossless Attention & Coding Agent Verification
 
 ![Tiered Attention Weight Retention and Layer-19 2D Sparse Map](figures/fig_near_lossless_1_attn.png)
 
@@ -35,48 +60,38 @@ Measured end-to-end inside SGLang on `1× RTX 5090 (32 GB)` + `1× Intel D5-P553
   <img src="figures/fig_frontier_quality_eval.png" width="64%" alt="SWE-bench Verified Submitted Patch Quality vs 2x 5090 TP=2 Pure HBM">
 </p>
 
-- **Attention Core Retention (`results/attention_profile_m3.json`)**: Across 960 decode evaluations over all 10 QSA layers, the Top-32 blocks concentrate **69.6%** of Top-512 Softmax mass (**98.5%** hit rate with distilled `m = 3`), whereas the tail tier (`Rank 385–512`) contributes only **1.6%** total mass.
-- **Coding Agent Parity (`results/frontier_swebench_verified_100.json`)**: Across `2,844` multi-turn `mini-swe-agent v2.4.6` calls (`0` server errors, `11.03B` block lookups at **99.48%** HBM hit rate), `1× 5090 + NVMe` reaches **87.5%** submitted-patch pass rate vs **85.0%** for `2× 5090 TP = 2` (`85.7% vs 84.6%` on `django`, `90.0% vs 86.4%` on `sympy`, `97.0% vs 98.0%` format compliance).
+- **Attention Mass Concentration (`results/attention_profile_m3.json`)**: Across `960` decode evaluations over all `10` QSA layers, the Top-32 blocks carry **69.6%** of Top-512 Softmax mass (**98.5%** hit rate with distilled `m = 3`), whereas the tail tier (`Rank 385–512`) contributes only **1.6%** total mass.
+- **Coding Agent Parity (`results/frontier_swebench_verified_100.json`)**: Across `2,844` multi-turn `mini-swe-agent v2.4.6` steps (`0` server errors, `11.03B` block lookups at **99.48%** HBM hit rate), `1× 5090 + NVMe` achieves **87.5%** submitted-patch pass rate vs **85.0%** on `2× 5090 TP = 2` (`85.7% vs 84.6%` on `django`, `90.0% vs 86.4%` on `sympy`, `97.0% vs 98.0%` valid format).
 
-## How It Works
+## Exploratory Co-Design: DFlash2 Speculative Decoding Insights
 
-![Qwen4 Hybrid Architecture with MFlashKV Sidecar](figures/fig_arch_qwen4_mflashkv.png)
+Combining MFlashKV with a 5-layer (`1.27 GiB`, `K = 8`) `DFlash2` draft model (`results/dflash2_parity_gate.json`, `results/exploratory_lab_results.json`, `docs/EXPLORATORY_LAB_REPORT.md`) reaches **558–578 tok/s** in single-stream HBM-resident regimes (`328.1 tok/s` at `32K` code edit with `0` mismatches vs AR and `8 / 8` on `256K`/`1M` NIAH under `Direct-UVA` fast path), while exposing three bottlenecks at higher concurrency or NVMe spill:
 
-- **HBM Block Index + 4 KiB Sector Match**: Keeps only Qwen4's `320 B/tok` block index (`1/32` of full KV) and a `2.44 GiB` block cache in HBM; each 4-token FP8 block is **4,096 B (4 KiB)**, mapping 1:1 to a single NVMe flash sector via `O_DIRECT`.
-- **3-Layer Lookahead Overlap**: `LookaheadQueryAdapter` predicts Top-512 block IDs 3 layers early (`L - 3`), hiding 8-queue `io_uring` SSD reads behind `~2.87 ms` of `3× GDN + MoE` compute (**70%–90%** less GPU wait without breaking `Full Decode CUDA Graph`).
-- **Residency-Aware Tie-Breaking (`δ* = 0.35`)**: Absorbs Qwen4's split-KV block traffic by favoring HBM-resident near-ties near the Top-512 cutoff, lifting `32K×32` cache hit rate from 84.6% to **97.3%** and throughput **3.25×** (`359 → 1,166 tok/s`).
+1. **Early compute saturation (`4K × 4`)**: Verifying `4 × 8 = 32` candidate tokens pushes throughput below AR (**441.7 vs 495.1 tok/s**).
+2. **`30×` GDN rollback state bloat (`ReplaySSM`)**: Fallback state recomputation breaks fused GDN kernels, dropping `4K × 4` from **441.7 → 142.1 tok/s** (`-67.8%`).
+3. **Verify scratch vs KV cache pressure**: Unshared BF16 verify scratch (`5,120 MiB` at `bs = 16`) steals HBM from KV caching, whereas native **SM120 FP8 verify + shared cross-row page table deduplication** shrinks `bs = 16` verify scratch **9.66×** (`5,120 → 530 MiB`) and speeds up the verify kernel **4.45×** (`324.69 → 72.91 μs`).
 
-<p align="center">
-  <img src="figures/fig_post3_ablation_clean.png" width="96%" alt="Lookahead Prefetch Stall Reduction and Residency-Aware Tail Tie-Breaking Ablation">
-</p>
+![DFlash2 Single-Stream Acceleration vs Concurrency Bottlenecks](figures/feishu_14_dflash2_decode.png)
 
-<p align="center">
-  <img src="figures/fig_post2_context_concurrency_matrix.png" width="48%" alt="28-Cell Context x Concurrency Throughput Matrix">
-  <img src="figures/fig_post1_bs1_1m_vram.png" width="48%" alt="Single-Request Decode Speed and Constant VRAM to 1M">
-</p>
-
-> [!NOTE]
-> Benchmarks isolate near-lossless FP8 KV offload by disabling orthogonal speculative drafting (`MTP` / `DFlash`) and 4-bit weight quantization. Cold 1M single-stream prefill takes ~22.9 min (`1,373 s`, vs **4.45 s** NVMe reload), and extreme small-context concurrency (`16K×64`, `874 tok/s`) saturates a single PCIe 4.0 ×4 NVMe drive (`2.65 GB/s`). Strict bit-exact (`--exact`, Layer-L exact fill) mode is under active optimization for the next release.
+![SM120 FP8 + Shared Page-Table Verify Co-Design](figures/feishu_15_dflash2_verify.png)
 
 ## Quick Start
 
 ```bash
-# 1. Build CUDA + io_uring engines (single-batch & continuous-batching SGLang server)
-make NVCC_ARCH=-arch=sm_120
-make test
+# 1. Build unified ABI v2 CUDA + io_uring library and host unit tests
+make NVCC_ARCH=-arch=sm_120 build/libmflash_unified.so build/test_unified_plugins
+./build/test_unified_plugins
 
-# 2. Fetch pre-distilled m=3 adapter weights (or distill in ~45s via scripts/train_lookahead_adapter.py)
-mkdir -p cache
-curl -L -o cache/lookahead_adapters_m3.pt \
-  https://github.com/SaladDay/qwen4-mflashkv/releases/download/v0.1.0/lookahead_adapters_m3.pt
-
-# 3. Run single-batch SGLang benchmark & regenerate all figures
+# 2. Extract 20.48 GB Qwen4 N-gram table to NVMe SSD (run once)
 export QWEN4_MODEL_PATH=/path/to/Qwen4-35B-A3B
-export MFLASHKV_NVME_DIR=/path/to/local_nvme_mount
-python3 scripts/bench_fullcard_sglang.py --mode hbm
-python3 scripts/bench_fullcard_sglang.py --mode offload_m3_v2 --hbm-slots 624640 --residency-bonus 0.35
-make plots
+python3 scripts/extract_qwen4_ngram_ssd.py --model-path "$QWEN4_MODEL_PATH" --out /path/to/nvme/qwen4_ngram_fp8.bin
 
-# 4. SGLang continuous-batching server plugin entry point
-#    Import src/sglang_mflashkv_plugin.py and set MFLASHKV_LIB_PATH=build/libmflashkv_qwen4_server.so
+# 3. Run unified L1/L2/NVMe benchmark & 0-8 GiB DRAM budget ablation
+python3 scripts/bench_unified_engine.py \
+  --model-path "$QWEN4_MODEL_PATH" \
+  --ngram-ssd-path /path/to/nvme/qwen4_ngram_fp8.bin \
+  --dram-gib 7.5 --ctx 32768 --bs 32
+
+# 4. Regenerate paper/article figures from results/*.json
+python3 scripts/plot_feishu_hero_and_dflash2.py
 ```

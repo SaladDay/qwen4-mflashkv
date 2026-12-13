@@ -8,3 +8,5 @@ cache/
 __pycache__/
 *.pyc
 .DS_Store
+figures/feishu_ref/
+figures/feishu_rev28/

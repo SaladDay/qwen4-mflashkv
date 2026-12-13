@@ -1,0 +1,124 @@
+{
+  "candidates": [
+    {
+      "rc": 0,
+      "draft_path": "/work/cache/dflash2_radixark",
+      "k": 8,
+      "draft_kv_ring_active": true,
+      "draft_kv_ring": {
+        "rows_per_req": 2176,
+        "positions": 2176,
+        "req_to_token_rows": 5,
+        "draft_pool_rows": 10944,
+        "per_req_mib": 10.62,
+        "pool_total_mib": 53.44
+      },
+      "status": "OK",
+      "init_s": 123.61,
+      "total_tokens": 384,
+      "total_verify_steps": 134,
+      "mean_tau": 2.866,
+      "mean_tok_s": 50.33,
+      "runs": [
+        {
+          "prompt_idx": 0,
+          "completion_tokens": 128,
+          "spec_verify_ct": 26,
+          "tau": 4.923,
+          "latency_s": 0.3213,
+          "tok_s": 398.35
+        },
+        {
+          "prompt_idx": 1,
+          "completion_tokens": 128,
+          "spec_verify_ct": 44,
+          "tau": 2.909,
+          "latency_s": 0.9146,
+          "tok_s": 139.95
+        },
+        {
+          "prompt_idx": 2,
+          "completion_tokens": 128,
+          "spec_verify_ct": 64,
+          "tau": 2.0,
+          "latency_s": 6.3931,
+          "tok_s": 20.02
+        }
+      ],
+      "name": "radixark"
+    },
+    {
+      "rc": 0,
+      "draft_path": "/work/cache/dflash2_incoai",
+      "k": 8,
+      "draft_kv_ring_active": true,
+      "draft_kv_ring": {
+        "rows_per_req": 2176,
+        "positions": 2176,
+        "req_to_token_rows": 5,
+        "draft_pool_rows": 10944,
+        "per_req_mib": 10.62,
+        "pool_total_mib": 53.44
+      },
+      "status": "OK",
+      "init_s": 142.21,
+      "total_tokens": 384,
+      "total_verify_steps": 129,
+      "mean_tau": 2.977,
+      "mean_tok_s": 164.73,
+      "runs": [
+        {
+          "prompt_idx": 0,
+          "completion_tokens": 128,
+          "spec_verify_ct": 27,
+          "tau": 4.741,
+          "latency_s": 0.3247,
+          "tok_s": 394.17
+        },
+        {
+          "prompt_idx": 1,
+          "completion_tokens": 128,
+          "spec_verify_ct": 33,
+          "tau": 3.879,
+          "latency_s": 0.8183,
+          "tok_s": 156.43
+        },
+        {
+          "prompt_idx": 2,
+          "completion_tokens": 128,
+          "spec_verify_ct": 69,
+          "tau": 1.855,
+          "latency_s": 1.1881,
+          "tok_s": 107.74
+        }
+      ],
+      "name": "incoai"
+    },
+    {
+      "rc": -9,
+      "draft_path": "/work/cache/dflash2_radixark",
+      "k": 16,
+      "draft_kv_ring_active": true,
+      "draft_kv_ring": {
+        "total_rows": 10944,
+        "charged_gb": 0.03
+      },
+      "status": "FAIL",
+      "tail": "Multi-thread loading shards: 100% Completed | 1/1 [00:00<00:00,  9.41it/s]\nMulti-thread loading shards: 100% Completed | 1/1 [00:00<00:00,  9.40it/s]\n[2026-12-12 16:49:58 PID72252] Using FP8 KV cache but no scaling factors provided. Defaulting to scaling factors of 1.0.\n[2026-12-12 16:49:58 PID72252] Load weight end. elapsed=0.23 s, type=DFlash2DraftModel, avail mem=6.03 GB, mem usage=1.29 GB.\n[2026-12-12 16:49:58 PID72252] DFLASH block size mismatch: using speculative_num_draft_tokens=16 but draft config block_size=8.\n[2026-12-12 16:49:58 PID72252] Initialized DFLASH draft runner. attention_backend=trtllm_mha, model=DFlash2DraftModel, block_size=16, draft_window_size=None, compact_cache=False\n[2026-12-12 16:49:58 PID72252] DFLASH draft runner ready. mask_token=<|MASK|>, mask_token_id=248077, mask_token_id_override=248077, noise_embed_scale=1.0\n[2026-12-12 16:49:58 PID72252] DFLASH fused KV materialization enabled. n_layers=5, num_kv_heads=2, head_dim=128\n[2026-12-12 16:49:58 PID72252] DFLASH aux graph runs on a side stream beside the draft prep\n[2026-12-12 16:49:58 PID72252] Reserving 0.10 GB of the KV budget for post-sizing multimodal allocations (feature-transport pools + embedding cache).\n[2026-12-12 16:49:58 PID72252] DFLASH draft KV ring: 10944 rows, 0.03 GB charged to the KV budget.\n[2026-12-12 16:49:58 PID72252] Scheduler hit an exception: Traceback (most recent call last):\n  File \"/sgl-workspace/sglang/python/sglang/srt/managers/scheduler.py\", line 7323, in run_scheduler_process\n    scheduler = Scheduler(server_args, port_args)\n                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/sgl-workspace/sglang/python/sglang/srt/managers/scheduler.py\", line 641, in __init__\n    self.init_model_worker()\n  File \"/sgl-workspace/sglang/python/sglang/srt/managers/scheduler.py\", line 1213, in init_model_worker\n    self.init_memory_pools()\n  File \"/sgl-workspace/sglang/python/sglang/srt/managers/scheduler.py\", line 1176, in init_memory_pools\n    self.init_target_memory_pool()\n  File \"/sgl-workspace/sglang/python/sglang/srt/managers/scheduler.py\", line 1166, in init_target_memory_pool\n    self.tp_worker.alloc_memory_pool(\n  File \"/sgl-workspace/sglang/python/sglang/srt/managers/tp_worker.py\", line 412, in alloc_memory_pool\n    self.model_runner.alloc_memory_pool(\n  File \"/sgl-workspace/sglang/python/sglang/srt/model_executor/model_runner.py\", line 1039, in alloc_memory_pool\n    result = self.kv_cache_configurator.configure(\n             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/sgl-workspace/sglang/python/sglang/srt/mem_cache/kv_cache_configurator.py\", line 614, in configure\n    config = self._resolve_memory_pool_config(pre_model_load_memory)\n             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/sgl-workspace/sglang/python/sglang/srt/mem_cache/kv_cache_configurator.py\", line 3559, in _resolve_memory_pool_config\n    available_bytes = self._profile_available_bytes(pre_model_load_memory)\n                      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/sgl-workspace/sglang/python/sglang/srt/mem_cache/kv_cache_configurator.py\", line 3409, in _profile_available_bytes\n    raise ValueError(\nValueError: Loaded weights leave no GPU memory for the KV cache under --mem-fraction-static=0.89. Raise --mem-fraction-static above 0.804 (minimum viable = 1 - available/pre = 0.8040). If using speculative decoding, draft weights are now counted.\n\n[2026-12-12 16:49:58] Received sigquit from a child process. It usually means the child failed.\n[2026-12-12 16:49:58] kill_process_tree called: parent_pid=72207, include_parent=True, pid=72207",
+      "name": "radixark"
+    },
+    {
+      "rc": -9,
+      "draft_path": "/work/cache/dflash2_incoai",
+      "k": 16,
+      "draft_kv_ring_active": true,
+      "draft_kv_ring": {
+        "total_rows": 10944,
+        "charged_gb": 0.03
+      },
+      "status": "FAIL",
+      "tail": "Multi-thread loading shards: 100% Completed | 1/1 [00:00<00:00,  9.56it/s]\nMulti-thread loading shards: 100% Completed | 1/1 [00:00<00:00,  9.55it/s]\n[2026-12-12 16:51:10 PID72428] Using FP8 KV cache but no scaling factors provided. Defaulting to scaling factors of 1.0.\n[2026-12-12 16:51:10 PID72428] Load weight end. elapsed=0.24 s, type=DFlash2DraftModel, avail mem=6.03 GB, mem usage=1.29 GB.\n[2026-12-12 16:51:10 PID72428] DFLASH block size mismatch: using speculative_num_draft_tokens=16 but draft config block_size=8.\n[2026-12-12 16:51:10 PID72428] Initialized DFLASH draft runner. attention_backend=trtllm_mha, model=DFlash2DraftModel, block_size=16, draft_window_size=None, compact_cache=False\n[2026-12-12 16:51:10 PID72428] DFLASH draft runner ready. mask_token=<|MASK|>, mask_token_id=248077, mask_token_id_override=248077, noise_embed_scale=1.0\n[2026-12-12 16:51:10 PID72428] DFLASH fused KV materialization enabled. n_layers=5, num_kv_heads=2, head_dim=128\n[2026-12-12 16:51:10 PID72428] DFLASH aux graph runs on a side stream beside the draft prep\n[2026-12-12 16:51:10 PID72428] Reserving 0.10 GB of the KV budget for post-sizing multimodal allocations (feature-transport pools + embedding cache).\n[2026-12-12 16:51:10 PID72428] DFLASH draft KV ring: 10944 rows, 0.03 GB charged to the KV budget.\n[2026-12-12 16:51:10 PID72428] Scheduler hit an exception: Traceback (most recent call last):\n  File \"/sgl-workspace/sglang/python/sglang/srt/managers/scheduler.py\", line 7323, in run_scheduler_process\n    scheduler = Scheduler(server_args, port_args)\n                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/sgl-workspace/sglang/python/sglang/srt/managers/scheduler.py\", line 641, in __init__\n    self.init_model_worker()\n  File \"/sgl-workspace/sglang/python/sglang/srt/managers/scheduler.py\", line 1213, in init_model_worker\n    self.init_memory_pools()\n  File \"/sgl-workspace/sglang/python/sglang/srt/managers/scheduler.py\", line 1176, in init_memory_pools\n    self.init_target_memory_pool()\n  File \"/sgl-workspace/sglang/python/sglang/srt/managers/scheduler.py\", line 1166, in init_target_memory_pool\n    self.tp_worker.alloc_memory_pool(\n  File \"/sgl-workspace/sglang/python/sglang/srt/managers/tp_worker.py\", line 412, in alloc_memory_pool\n    self.model_runner.alloc_memory_pool(\n  File \"/sgl-workspace/sglang/python/sglang/srt/model_executor/model_runner.py\", line 1039, in alloc_memory_pool\n    result = self.kv_cache_configurator.configure(\n             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/sgl-workspace/sglang/python/sglang/srt/mem_cache/kv_cache_configurator.py\", line 614, in configure\n    config = self._resolve_memory_pool_config(pre_model_load_memory)\n             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/sgl-workspace/sglang/python/sglang/srt/mem_cache/kv_cache_configurator.py\", line 3559, in _resolve_memory_pool_config\n    available_bytes = self._profile_available_bytes(pre_model_load_memory)\n                      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/sgl-workspace/sglang/python/sglang/srt/mem_cache/kv_cache_configurator.py\", line 3409, in _profile_available_bytes\n    raise ValueError(\nValueError: Loaded weights leave no GPU memory for the KV cache under --mem-fraction-static=0.89. Raise --mem-fraction-static above 0.804 (minimum viable = 1 - available/pre = 0.8040). If using speculative decoding, draft weights are now counted.\n\n[2026-12-12 16:51:10] Received sigquit from a child process. It usually means the child failed.\n[2026-12-12 16:51:10] kill_process_tree called: parent_pid=72372, include_parent=True, pid=72372",
+      "name": "incoai"
+    }
+  ]
+}

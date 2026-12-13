@@ -1,10 +1,9 @@
-// Unified 3-Tier Exclusive KV Cache Engine (HBM FP8 ∩ NUMA-0 Pinned DRAM = empty + Contiguous LBA NVMe)
-// Supports PROFILE_EXACT (SEL_EXACT_TWOPASS + FMT_FP8_4K), PROFILE_APPROX_FP8 (SEL_LOOKAHEAD_SINGLE + FMT_FP8_4K),
-// and PROFILE_APPROX_INT4 (SEL_LOOKAHEAD_SINGLE + FMT_SYM_INT4_2K) over a single frozen C ABI (src/mflash_unified.h).
+// Unified 3-Tier Exclusive L1/L2/NVMe Cache Engine (L1 GPU HBM ∩ L2 NUMA-0 Pinned DRAM = empty + Contiguous LBA NVMe)
+// Pure 4 KiB FP8 KV payload over ABI v2 (src/mflash_unified.h).
 
 #include "mflash_unified.h"
 #include "unified/dram_eviction_policy.hpp"
-#include "unified/int4_sector_pairer.hpp"
+#include "unified/ngram_ssd_engine.cuh"
 #include "unified/pt_delta_builder.hpp"
 #include "unified/uva_kernels.cuh"
 
@@ -30,6 +29,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <mutex>
 #include <vector>
 
 #if defined(__x86_64__)
@@ -97,357 +97,43 @@ __device__ __forceinline__ void u_st_volatile_sys_u64(volatile uint64_t *ptr, ui
     asm volatile("st.volatile.global.u64 [%0], %1;" :: "l"(ptr), "l"(val) : "memory");
 }
 
+__device__ __forceinline__ void u_st_volatile_sys_u32(volatile uint32_t *ptr, uint32_t val) {
+    asm volatile("st.volatile.global.u32 [%0], %1;" :: "l"(ptr), "r"(val) : "memory");
+}
+
 __device__ __forceinline__ uint64_t u_read_globaltimer_ns() {
     uint64_t t;
     asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
     return t;
 }
 
-// ======================== Phase 1 (L-3 Speculative) CUDA Kernels ========================
+// Internal compact GPU miss list structures (zero ABI impact on src/mflash_unified.h)
+struct alignas(8) CompactMissItem {
+    uint16_t b;
+    uint16_t pos;
+    int32_t lidx;
+};
 
-__global__ void unified_p1_clear_kernel(
-    int q_idx,
-    uint32_t max_logical_blks,
-    uint32_t spec_slots_per_bank,
-    const int32_t *__restrict__ d_mode,
-    uint32_t *__restrict__ d_p1_dram_cnt,
-    uint32_t *__restrict__ d_p1_ssd_cnt,
-    uint32_t *__restrict__ d_p1_woke_cpu,
-    uint32_t *__restrict__ d_cur_spec_mc,
-    const int32_t *__restrict__ d_spec_prev_lidx,
-    int32_t *__restrict__ d_spec_slot
-) {
-    if (*d_mode != ROUTE_TRITIER_SPILL) return;
-    if (d_spec_slot != nullptr && d_spec_prev_lidx != nullptr && d_cur_spec_mc != nullptr) {
-        uint32_t prev = d_cur_spec_mc[q_idx];
-        if (prev > spec_slots_per_bank) prev = spec_slots_per_bank;
-        int32_t *sl = d_spec_slot + static_cast<size_t>(q_idx) * static_cast<size_t>(max_logical_blks);
-        const int32_t *pl = d_spec_prev_lidx + static_cast<size_t>(q_idx) * static_cast<size_t>(spec_slots_per_bank);
-        for (uint32_t i = static_cast<uint32_t>(threadIdx.x); i < prev; i += blockDim.x) {
-            const int32_t lidx = pl[i];
-            if (lidx >= 0 && static_cast<uint32_t>(lidx) < max_logical_blks) sl[lidx] = -1;
-        }
-    }
-    __syncthreads();
-    if (threadIdx.x == 0) {
-        d_p1_dram_cnt[q_idx] = 0U;
-        d_p1_ssd_cnt[q_idx] = 0U;
-        d_p1_woke_cpu[q_idx] = 0U;
-        if (d_cur_spec_mc) d_cur_spec_mc[q_idx] = 0U;
-    }
-}
+struct alignas(8) CompactResolvedSlot {
+    uint16_t b;
+    uint16_t pos;
+    uint32_t resolved_slot;
+};
 
-__global__ void unified_p1_select_and_route_kernel(
-    int q_idx,
-    int bs,
-    int k_stride,
-    int logits_stride,
-    uint32_t max_logical_blks,
-    uint32_t spec_slots_per_bank,
-    uint32_t dram_slots_per_layer,
-    const int32_t *__restrict__ d_mode,
-    const int32_t *__restrict__ d_k_pre,
-    const float *__restrict__ d_spec_bonus_scale,
-    const int32_t *__restrict__ d_page_table,
-    const int32_t *__restrict__ d_req_base_blk,
-    const int32_t *__restrict__ req_slots,
-    const float *__restrict__ logits,
-    const int32_t *__restrict__ blk_ids,
-    const int32_t *__restrict__ comp_lens,
-    const int32_t *__restrict__ seq_lens,
-    uint32_t *__restrict__ d_dram_touched_bits,
-    int32_t *__restrict__ d_spec_slot,
-    int32_t *__restrict__ d_spec_prev_lidx,
-    uint32_t *__restrict__ d_cur_spec_mc,
-    uint32_t *__restrict__ d_p1_dram_cnt,
-    uint32_t *__restrict__ d_p1_ssd_cnt,
-    UnifiedDramWorkItem *__restrict__ d_p1_dram_worklist,
-    UnifiedLayerDoorbell *__restrict__ d_doorbells
-) {
-    if (*d_mode != ROUTE_TRITIER_SPILL) return;
-    const int b = static_cast<int>(blockIdx.x);
-    if (b >= bs) return;
-    const int tid = static_cast<int>(threadIdx.x); // 0..511
+struct alignas(4096) CompactLayerCtrl {
+    volatile uint32_t miss_cnt;
+    volatile uint32_t overflow;
+    volatile uint32_t gpu_compact_eligible;
+    volatile uint32_t use_compact;
+    volatile uint32_t resolved_cnt;
+    volatile uint32_t hbm_hits;
+    volatile uint32_t dram_hits;
+    uint32_t pad0;
+    alignas(16) CompactMissItem misses[MFLASH_U_MAX_MISS_PER_LAYER];
+    alignas(16) CompactResolvedSlot resolved[MFLASH_U_MAX_MISS_PER_LAYER];
+};
 
-    int k_pre = *d_k_pre;
-    if (k_pre < 1) k_pre = 1;
-    if (k_pre > MFLASH_U_TOPK_BLKS) k_pre = MFLASH_U_TOPK_BLKS;
-
-    const int32_t bid = (tid < k_stride) ? blk_ids[static_cast<size_t>(b) * static_cast<size_t>(k_stride) + tid] : -1;
-    UnifiedLayerDoorbell *db = &d_doorbells[q_idx];
-
-    __shared__ float s_val[MFLASH_U_TOPK_BLKS];
-    __shared__ int32_t s_id[MFLASH_U_TOPK_BLKS];
-    __shared__ float s_boost[MFLASH_U_TOPK_BLKS];
-    __shared__ float s_ssd_cutoff;
-
-    const int r_slot = req_slots[b];
-    const int32_t base = (r_slot > 0 && r_slot < MFLASH_U_MAX_BS) ? d_req_base_blk[r_slot] : -1;
-    const int slen = (seq_lens != nullptr) ? seq_lens[b] : 0;
-    const int max_hist_blk = (slen > 4) ? ((slen - 1) >> 2) : 0;
-    const int clen = (comp_lens != nullptr) ? comp_lens[b] : max_hist_blk;
-
-    const bool has_dram = (dram_slots_per_layer > 0U);
-    const int32_t *pt_layer = d_page_table + static_cast<size_t>(q_idx) * static_cast<size_t>(max_logical_blks);
-
-    int32_t chosen_bid = -1;
-    bool ssd_ok = false;
-
-    if (logits != nullptr && comp_lens != nullptr && logits_stride > 0) {
-        const float *row = logits + static_cast<size_t>(b) * static_cast<size_t>(logits_stride);
-        float v = -1e30f;
-        if (bid >= 0 && bid < clen) {
-            const float raw = row[bid];
-            if (raw == raw) v = raw;
-        }
-        float ssd_bonus = *d_spec_bonus_scale;
-        if (ssd_bonus < 0.0f) {
-            ssd_bonus = (bs <= 8) ? 0.0f : (-ssd_bonus);
-        }
-        const bool compute_ssd_mask = has_dram && (ssd_bonus > 0.0f) && (clen > MFLASH_U_TOPK_BLKS);
-        if (compute_ssd_mask) {
-            s_val[tid] = (v > -1e10f && v < 1e20f) ? v : 0.0f;
-            __syncthreads();
-            for (int st = 256; st > 0; st >>= 1) {
-                if (tid < st) s_val[tid] += s_val[tid + st];
-                __syncthreads();
-            }
-            const float top_mean = fmaxf(s_val[0] / static_cast<float>(MFLASH_U_TOPK_BLKS), 0.1f);
-            bool is_res = false;
-            if (base >= 0 && bid >= 0 && bid < clen) {
-                const int32_t lidx = base + bid;
-                if (lidx >= 0 && static_cast<uint32_t>(lidx) < max_logical_blks) {
-                    is_res = (pt_layer[lidx] >= 0);
-                }
-            }
-            const float boost_v = (is_res && v > -1e10f) ? (v + ssd_bonus * 0.65f * top_mean) : v;
-            s_boost[tid] = boost_v;
-            __syncthreads();
-            for (int k = 2; k <= MFLASH_U_TOPK_BLKS; k <<= 1) {
-                for (int j = k >> 1; j > 0; j >>= 1) {
-                    const int ixj = tid ^ j;
-                    if (ixj > tid) {
-                        const bool want_desc = ((tid & k) == 0);
-                        const float vi = s_boost[tid];
-                        const float vj = s_boost[ixj];
-                        if (want_desc ? (vi < vj) : (vi > vj)) {
-                            s_boost[tid] = vj;
-                            s_boost[ixj] = vi;
-                        }
-                    }
-                    __syncthreads();
-                }
-            }
-            if (tid == 0) s_ssd_cutoff = s_boost[k_pre - 1];
-            __syncthreads();
-        } else if (tid == 0) {
-            s_ssd_cutoff = -1e30f;
-        }
-        __syncthreads();
-
-        if (k_pre >= MFLASH_U_TOPK_BLKS && !compute_ssd_mask) {
-            chosen_bid = bid;
-            ssd_ok = (bid >= 0);
-        } else {
-            s_val[tid] = v;
-            s_id[tid] = bid;
-            __syncthreads();
-            for (int k = 2; k <= MFLASH_U_TOPK_BLKS; k <<= 1) {
-                for (int j = k >> 1; j > 0; j >>= 1) {
-                    const int ixj = tid ^ j;
-                    if (ixj > tid) {
-                        const bool want_desc = ((tid & k) == 0);
-                        const float vi = s_val[tid];
-                        const float vj = s_val[ixj];
-                        if (want_desc ? (vi < vj) : (vi > vj)) {
-                            s_val[tid] = vj;
-                            s_val[ixj] = vi;
-                            const int32_t idi = s_id[tid];
-                            s_id[tid] = s_id[ixj];
-                            s_id[ixj] = idi;
-                        }
-                    }
-                    __syncthreads();
-                }
-            }
-            if (tid < k_pre && s_id[tid] >= 0) {
-                chosen_bid = s_id[tid];
-                ssd_ok = (!compute_ssd_mask || s_val[tid] >= s_ssd_cutoff);
-            }
-        }
-    } else {
-        if (tid < k_pre && bid >= 0) {
-            chosen_bid = bid;
-            ssd_ok = true;
-        }
-    }
-
-    int32_t out_spec_bid = -1;
-    if (tid < k_pre && chosen_bid >= 0 && chosen_bid < max_hist_blk && base >= 0) {
-        const int32_t lidx = base + chosen_bid;
-        if (lidx >= 0 && static_cast<uint32_t>(lidx) < max_logical_blks) {
-            const int32_t pte = pt_layer[lidx];
-            if (pte >= 0) {
-                if ((pte & MFLASH_U_PTE_TIER_DRAM_BIT) != 0) {
-                    const uint32_t gslot = static_cast<uint32_t>(pte & MFLASH_U_PTE_SLOT_MASK);
-                    const uint32_t layer_vbase = static_cast<uint32_t>(q_idx) * dram_slots_per_layer;
-                    if (d_dram_touched_bits != nullptr && gslot >= layer_vbase && gslot < layer_vbase + dram_slots_per_layer) {
-                        const uint32_t touched_words = (dram_slots_per_layer + 31U) >> 5;
-                        unified_touch_bitmap_set_dev(
-                            d_dram_touched_bits + static_cast<size_t>(q_idx) * static_cast<size_t>(touched_words),
-                            gslot - layer_vbase
-                        );
-                    }
-                    if (d_spec_slot != nullptr && d_p1_dram_worklist != nullptr) {
-                        int32_t *sl = d_spec_slot + static_cast<size_t>(q_idx) * static_cast<size_t>(max_logical_blks);
-                        if (atomicCAS(&sl[lidx], -1, -2) == -1) {
-                            const uint32_t s = atomicAdd(&d_p1_dram_cnt[q_idx], 1U);
-                            if (s < spec_slots_per_bank) {
-                                sl[lidx] = static_cast<int32_t>(s);
-                                atomicMax(&d_cur_spec_mc[q_idx], s + 1U);
-                                d_spec_prev_lidx[static_cast<size_t>(q_idx) * static_cast<size_t>(spec_slots_per_bank) + s] = lidx;
-                                d_p1_dram_worklist[static_cast<size_t>(q_idx) * static_cast<size_t>(spec_slots_per_bank) + s] =
-                                    UnifiedDramWorkItem{static_cast<uint16_t>(b), 0U, gslot, lidx, s};
-                            } else {
-                                sl[lidx] = -1;
-                            }
-                        }
-                    }
-                }
-            } else if (ssd_ok) {
-                out_spec_bid = chosen_bid | MFLASH_U_SPEC_BID_SSD_OK_BIT;
-                atomicAdd(&d_p1_ssd_cnt[q_idx], 1U);
-            }
-        }
-    }
-    db->spec_blk_ids[static_cast<size_t>(b) * MFLASH_U_TOPK_BLKS + static_cast<size_t>(tid)] = out_spec_bid;
-}
-
-__global__ void unified_p1_ring_doorbell_kernel(
-    int q_idx,
-    int bs,
-    uint32_t spec_slots_per_bank,
-    const int32_t *__restrict__ d_mode,
-    const int32_t *__restrict__ d_k_pre,
-    uint32_t *__restrict__ d_p1_dram_cnt,
-    const uint32_t *__restrict__ d_p1_ssd_cnt,
-    uint32_t *__restrict__ d_p1_woke_cpu,
-    const int32_t *__restrict__ req_slots,
-    const int32_t *__restrict__ seq_lens,
-    uint64_t *__restrict__ d_spec_layer_seq,
-    UnifiedLayerDoorbell *__restrict__ d_doorbells
-) {
-    if (*d_mode != ROUTE_TRITIER_SPILL) return;
-    if (threadIdx.x == 0 && d_p1_dram_cnt[q_idx] > spec_slots_per_bank) {
-        d_p1_dram_cnt[q_idx] = spec_slots_per_bank;
-    }
-    if (d_p1_ssd_cnt[q_idx] == 0U) {
-        if (threadIdx.x == 0) d_p1_woke_cpu[q_idx] = 0U;
-        return;
-    }
-    const int tid = static_cast<int>(threadIdx.x);
-    UnifiedLayerDoorbell *db = &d_doorbells[q_idx];
-    if (tid == 0) {
-        int kp = *d_k_pre;
-        if (kp < 1) kp = 1;
-        if (kp > MFLASH_U_TOPK_BLKS) kp = MFLASH_U_TOPK_BLKS;
-        uint32_t dram_used = d_p1_dram_cnt[q_idx];
-        if (dram_used > spec_slots_per_bank) dram_used = spec_slots_per_bank;
-        db->spec_batch_size = static_cast<uint32_t>(bs);
-        db->spec_k_pre = static_cast<uint32_t>(kp);
-        db->spec_pad[0] = dram_used; // base slot offset in d_spec_hbm_bank for CPU-prefetched NVMe blocks
-        d_p1_woke_cpu[q_idx] = 1U;
-    }
-    if (tid < bs) {
-        db->spec_req_slots[tid] = req_slots[tid];
-        db->spec_seq_lens[tid] = seq_lens[tid];
-    }
-    __syncthreads();
-    if (tid == 0) {
-        __threadfence_system();
-        const uint64_t ns = d_spec_layer_seq[q_idx] + 1ULL;
-        d_spec_layer_seq[q_idx] = ns;
-        u_st_volatile_sys_u64(&db->spec_posted_seq, ns);
-    }
-}
-
-__global__ void unified_p1_wait_cpu_kernel(
-    int q_idx,
-    uint32_t spec_slots_per_bank,
-    const int32_t *__restrict__ d_mode,
-    const uint32_t *__restrict__ d_p1_woke_cpu,
-    const uint64_t *__restrict__ d_spec_layer_seq,
-    const UnifiedLayerDoorbell *__restrict__ d_doorbells,
-    uint32_t *__restrict__ d_cur_spec_mc,
-    uint32_t *__restrict__ d_timeout_flag
-) {
-    if (threadIdx.x != 0) return;
-    if (*d_mode != ROUTE_TRITIER_SPILL) return;
-    if (d_p1_woke_cpu[q_idx] == 0U) return;
-
-    const UnifiedLayerDoorbell *db = &d_doorbells[q_idx];
-    const uint64_t target = d_spec_layer_seq[q_idx];
-    const volatile uint64_t *ready_ptr = &db->spec_ready_seq;
-    const uint64_t t0 = u_read_globaltimer_ns();
-    constexpr uint64_t kMaxNs = 20000000000ULL;
-    while (u_ld_volatile_sys_u64(ready_ptr) < target) {
-        if (u_read_globaltimer_ns() - t0 > kMaxNs) {
-            *d_timeout_flag = 1U;
-            return;
-        }
-    }
-    __threadfence_system();
-    uint32_t ssd_cnt = u_ld_volatile_sys_u32(&db->spec_miss_count);
-    uint32_t dram_base = db->spec_pad[0];
-    uint32_t tot = dram_base + ssd_cnt;
-    if (tot > spec_slots_per_bank) tot = spec_slots_per_bank;
-    d_cur_spec_mc[q_idx] = tot;
-}
-
-__global__ void unified_p1_scatter_staging_kernel(
-    int q_idx,
-    uint32_t spec_slots_per_bank,
-    const int32_t *__restrict__ d_mode,
-    const uint32_t *__restrict__ d_p1_woke_cpu,
-    const uint32_t *__restrict__ d_cur_spec_mc,
-    const UnifiedLayerDoorbell *__restrict__ d_doorbells,
-    const uint4 *__restrict__ d_spec_staging_bank,
-    uint4 *__restrict__ d_spec_hbm_bank
-) {
-    if (*d_mode != ROUTE_TRITIER_SPILL || d_p1_woke_cpu[q_idx] == 0U) return;
-    const UnifiedLayerDoorbell *db = &d_doorbells[q_idx];
-    const uint32_t dram_base = db->spec_pad[0];
-    uint32_t tot = d_cur_spec_mc[q_idx];
-    if (tot > spec_slots_per_bank) tot = spec_slots_per_bank;
-    if (tot <= dram_base || d_spec_staging_bank == nullptr || d_spec_hbm_bank == nullptr) return;
-    const uint32_t ssd_mc = tot - dram_base;
-    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
-    const uint32_t gstride = static_cast<uint32_t>(gridDim.x);
-
-    __shared__ uint32_t s_tag0;
-    __shared__ uint32_t s_tag1;
-    uint32_t idx = static_cast<uint32_t>(blockIdx.x);
-    for (; idx + gstride < ssd_mc; idx += 2U * gstride) {
-        if (tid == 0) {
-            s_tag0 = db->spec_miss_src[idx];
-            s_tag1 = db->spec_miss_src[idx + gstride];
-        }
-        __syncthreads();
-        const uint4 v0 = d_spec_staging_bank[static_cast<size_t>(s_tag0 & MFLASH_U_SRC_TAG_MASK) * 256ULL + tid];
-        const uint4 v1 = d_spec_staging_bank[static_cast<size_t>(s_tag1 & MFLASH_U_SRC_TAG_MASK) * 256ULL + tid];
-        d_spec_hbm_bank[static_cast<size_t>(dram_base + idx) * 256ULL + tid] = v0;
-        d_spec_hbm_bank[static_cast<size_t>(dram_base + idx + gstride) * 256ULL + tid] = v1;
-        __syncthreads();
-    }
-    if (idx < ssd_mc) {
-        if (tid == 0) s_tag0 = db->spec_miss_src[idx];
-        __syncthreads();
-        const uint4 v0 = d_spec_staging_bank[static_cast<size_t>(s_tag0 & MFLASH_U_SRC_TAG_MASK) * 256ULL + tid];
-        d_spec_hbm_bank[static_cast<size_t>(dram_base + idx) * 256ULL + tid] = v0;
-    }
-}
-
-// ======================== Phase 2 / Unified Decode Kernels ========================
+// ======================== Unified Decode Kernels ========================
 
 __global__ void unified_reset_layer_work_kernel(
     int q_idx,
@@ -455,32 +141,38 @@ __global__ void unified_reset_layer_work_kernel(
     uint32_t *__restrict__ d_nvme_miss_count,
     uint32_t *__restrict__ d_tmp_hbm_cnt,
     uint32_t *__restrict__ d_tmp_dram_cnt,
-    uint32_t *__restrict__ d_tmp_spec_cnt
+    CompactLayerCtrl *__restrict__ d_compact
 ) {
     *d_dram_work_count = 0U;
     *d_nvme_miss_count = 0U;
     d_tmp_hbm_cnt[q_idx] = 0U;
     d_tmp_dram_cnt[q_idx] = 0U;
-    d_tmp_spec_cnt[q_idx] = 0U;
+    if (d_compact != nullptr) {
+        CompactLayerCtrl *cl = &d_compact[q_idx];
+        cl->miss_cnt = 0U;
+        cl->overflow = 0U;
+        cl->gpu_compact_eligible = 0U;
+        cl->use_compact = 0U;
+        cl->resolved_cnt = 0U;
+    }
 }
 
 __global__ void unified_classify_and_route_kernel(
     int q_idx,
     int bs,
     int k_stride,
-    int sel_mode,
     uint32_t max_logical_blks,
     uint32_t dram_slots_per_layer,
-    uint32_t total_la_hbm_slots,
+    uint32_t hbm_slots_per_layer,
     const int32_t *__restrict__ d_mode,
     const int32_t *__restrict__ blk_ids,
     const int32_t *__restrict__ req_slots,
     const int32_t *__restrict__ seq_lens,
     const int32_t *__restrict__ d_req_base_blk,
     const int32_t *__restrict__ d_page_table,
-    const int32_t *__restrict__ d_spec_slot,
     int32_t *__restrict__ d_layer_blk_ids,
     uint32_t *__restrict__ d_dram_touched_bits,
+    uint32_t *__restrict__ d_hbm_touched_bits,
     uint32_t *__restrict__ d_cur_valid_counts,
     uint32_t *__restrict__ d_cur_resolved_slots,
     int32_t *__restrict__ d_cur_resolved_lidxs,
@@ -489,7 +181,7 @@ __global__ void unified_classify_and_route_kernel(
     uint32_t *__restrict__ d_nvme_miss_count,
     uint32_t *__restrict__ d_tmp_hbm_cnt,
     uint32_t *__restrict__ d_tmp_dram_cnt,
-    uint32_t *__restrict__ d_tmp_spec_cnt
+    CompactLayerCtrl *__restrict__ d_compact
 ) {
     const int b = static_cast<int>(blockIdx.x);
     if (b >= bs) return;
@@ -504,7 +196,7 @@ __global__ void unified_classify_and_route_kernel(
     layer_bids_dst[tid] = bid0;
     layer_bids_dst[tid + 256] = bid1;
 
-    if (mode == ROUTE_IDLE) {
+    if (mode == CACHE_IDLE) {
         if (tid == 0) d_cur_valid_counts[b] = 0U;
         return;
     }
@@ -524,18 +216,20 @@ __global__ void unified_classify_and_route_kernel(
     const int max_hist_blk = (slen - 1) >> 2;
     const int completed_tail_blk = ((slen & 3) == 0) ? max_hist_blk : -1;
     const int32_t *pt_layer = d_page_table + static_cast<size_t>(q_idx) * static_cast<size_t>(max_logical_blks);
-    const int32_t *sp_layer = (sel_mode == SEL_EXACT_TWOPASS && d_spec_slot != nullptr)
-        ? (d_spec_slot + static_cast<size_t>(q_idx) * static_cast<size_t>(max_logical_blks))
-        : nullptr;
 
     const uint32_t layer_vbase = static_cast<uint32_t>(q_idx) * dram_slots_per_layer;
     const uint32_t touched_words = (dram_slots_per_layer + 31U) >> 5;
     uint32_t *tbits_layer = (d_dram_touched_bits != nullptr && touched_words > 0U)
         ? (d_dram_touched_bits + static_cast<size_t>(q_idx) * static_cast<size_t>(touched_words))
         : nullptr;
+    const uint32_t layer_hbase = static_cast<uint32_t>(q_idx) * hbm_slots_per_layer;
+    const uint32_t hbm_touched_words = (hbm_slots_per_layer + 31U) >> 5;
+    uint32_t *hbits_layer = (dram_slots_per_layer > 0U && d_hbm_touched_bits != nullptr && hbm_touched_words > 0U)
+        ? (d_hbm_touched_bits + static_cast<size_t>(q_idx) * static_cast<size_t>(hbm_touched_words))
+        : nullptr;
 
     auto resolve_one = [&](int32_t bid, uint32_t &out_slot, int32_t &out_lidx, uint8_t &kind) {
-        // kind: 0=invalid, 1=hbm/tail, 2=spec_hbm, 3=dram, 4=nvme_miss
+        // kind: 0=invalid, 1=hbm/tail, 3=dram, 4=nvme_miss
         out_slot = 0xFFFFFFFFU;
         out_lidx = -1;
         kind = 0;
@@ -554,16 +248,12 @@ __global__ void unified_classify_and_route_kernel(
                             unified_touch_bitmap_set_dev(tbits_layer, gslot - layer_vbase);
                         }
                     } else {
-                        out_slot = static_cast<uint32_t>(pte);
+                        const uint32_t gslot = static_cast<uint32_t>(pte);
+                        out_slot = gslot;
                         kind = 1;
-                    }
-                } else if (sp_layer != nullptr) {
-                    const int32_t sp = sp_layer[lidx];
-                    if (sp >= 0) {
-                        out_slot = MFLASH_U_SRC_TAG_SPEC_HBM_BIT | static_cast<uint32_t>(sp);
-                        kind = 2;
-                    } else {
-                        kind = 4;
+                        if (hbits_layer != nullptr && gslot >= layer_hbase && gslot < layer_hbase + hbm_slots_per_layer) {
+                            unified_touch_bitmap_set_dev(hbits_layer, gslot - layer_hbase);
+                        }
                     }
                 } else {
                     kind = 4;
@@ -588,7 +278,7 @@ __global__ void unified_classify_and_route_kernel(
 
     __shared__ uint16_t s_v0[8], s_v1[8], s_d0[8], s_d1[8];
     __shared__ uint32_t s_dram_base;
-    __shared__ uint32_t s_hbm_tot, s_spec_tot, s_nvme_tot;
+    __shared__ uint32_t s_hbm_tot, s_nvme_tot;
 
     const int warp = tid >> 5;
     const int lane = tid & 31;
@@ -599,11 +289,10 @@ __global__ void unified_classify_and_route_kernel(
     const int wv0 = __popc(mv0 & below), wv1 = __popc(mv1 & below);
     const int wd0 = __popc(md0 & below), wd1 = __popc(md1 & below);
 
-    const uint32_t mh = __ballot_sync(0xFFFFFFFFU, k0 == 1) , mh1 = __ballot_sync(0xFFFFFFFFU, k1 == 1);
-    const uint32_t ms = __ballot_sync(0xFFFFFFFFU, k0 == 2) , ms1 = __ballot_sync(0xFFFFFFFFU, k1 == 2);
-    const uint32_t mn = __ballot_sync(0xFFFFFFFFU, k0 == 4) , mn1 = __ballot_sync(0xFFFFFFFFU, k1 == 4);
+    const uint32_t mh = __ballot_sync(0xFFFFFFFFU, k0 == 1), mh1 = __ballot_sync(0xFFFFFFFFU, k1 == 1);
+    const uint32_t mn = __ballot_sync(0xFFFFFFFFU, k0 == 4), mn1 = __ballot_sync(0xFFFFFFFFU, k1 == 4);
 
-    if (tid == 0) { s_hbm_tot = 0; s_spec_tot = 0; s_nvme_tot = 0; }
+    if (tid == 0) { s_hbm_tot = 0; s_nvme_tot = 0; }
     if (lane == 31) {
         s_v0[warp] = static_cast<uint16_t>(__popc(mv0));
         s_v1[warp] = static_cast<uint16_t>(__popc(mv1));
@@ -614,10 +303,8 @@ __global__ void unified_classify_and_route_kernel(
 
     if (lane == 0) {
         const uint32_t ch = static_cast<uint32_t>(__popc(mh) + __popc(mh1));
-        const uint32_t cs = static_cast<uint32_t>(__popc(ms) + __popc(ms1));
         const uint32_t cn = static_cast<uint32_t>(__popc(mn) + __popc(mn1));
         if (ch) atomicAdd(&s_hbm_tot, ch);
-        if (cs) atomicAdd(&s_spec_tot, cs);
         if (cn) atomicAdd(&s_nvme_tot, cn);
     }
     __syncthreads();
@@ -633,50 +320,54 @@ __global__ void unified_classify_and_route_kernel(
         if (s_nvme_tot > 0U) atomicAdd(d_nvme_miss_count, s_nvme_tot);
         if (s_hbm_tot > 0U) atomicAdd(&d_tmp_hbm_cnt[q_idx], s_hbm_tot);
         if (ad > 0) atomicAdd(&d_tmp_dram_cnt[q_idx], static_cast<uint32_t>(ad));
-        if (s_spec_tot > 0U) atomicAdd(&d_tmp_spec_cnt[q_idx], s_spec_tot);
     }
     __syncthreads();
 
+    CompactLayerCtrl *cl_ptr = (d_compact != nullptr) ? &d_compact[q_idx] : nullptr;
     if (v0) {
         const uint32_t p0 = static_cast<uint32_t>(s_v0[warp]) + static_cast<uint32_t>(wv0);
         const size_t idx0 = static_cast<size_t>(b) * MFLASH_U_TOPK_BLKS + p0;
-        uint32_t out_r0 = r0;
         if (dm0) {
             const uint32_t wi = s_dram_base + static_cast<uint32_t>(s_d0[warp]) + static_cast<uint32_t>(wd0);
-            const uint32_t dst_spec = (wi < total_la_hbm_slots) ? wi : 0xFFFFFFFFU;
-            if (dst_spec != 0xFFFFFFFFU) {
-                out_r0 = MFLASH_U_SRC_TAG_SPEC_HBM_BIT | dst_spec;
-            }
             d_dram_worklist[wi] = UnifiedDramWorkItem{
                 static_cast<uint16_t>(b),
                 static_cast<uint16_t>(p0),
                 r0 & MFLASH_U_PTE_SLOT_MASK,
                 l0,
-                dst_spec
+                0xFFFFFFFFU
             };
+        } else if (k0 == 4 && cl_ptr != nullptr) {
+            const uint32_t ci = atomicAdd(const_cast<uint32_t *>(&cl_ptr->miss_cnt), 1U);
+            if (ci < static_cast<uint32_t>(MFLASH_U_MAX_MISS_PER_LAYER)) {
+                cl_ptr->misses[ci] = CompactMissItem{static_cast<uint16_t>(b), static_cast<uint16_t>(p0), l0};
+            } else {
+                cl_ptr->overflow = 1U;
+            }
         }
-        d_cur_resolved_slots[idx0] = out_r0;
+        d_cur_resolved_slots[idx0] = r0;
         d_cur_resolved_lidxs[idx0] = l0;
     }
     if (v1) {
-        const uint32_t p1 = static_cast<uint32_t>(s_v1[warp]) + static_cast<uint32_t>(wd1 * 0 + wv1);
+        const uint32_t p1 = static_cast<uint32_t>(s_v1[warp]) + static_cast<uint32_t>(wv1);
         const size_t idx1 = static_cast<size_t>(b) * MFLASH_U_TOPK_BLKS + p1;
-        uint32_t out_r1 = r1;
         if (dm1) {
             const uint32_t wi = s_dram_base + static_cast<uint32_t>(s_d1[warp]) + static_cast<uint32_t>(wd1);
-            const uint32_t dst_spec = (wi < total_la_hbm_slots) ? wi : 0xFFFFFFFFU;
-            if (dst_spec != 0xFFFFFFFFU) {
-                out_r1 = MFLASH_U_SRC_TAG_SPEC_HBM_BIT | dst_spec;
-            }
             d_dram_worklist[wi] = UnifiedDramWorkItem{
                 static_cast<uint16_t>(b),
                 static_cast<uint16_t>(p1),
                 r1 & MFLASH_U_PTE_SLOT_MASK,
                 l1,
-                dst_spec
+                0xFFFFFFFFU
             };
+        } else if (k1 == 4 && cl_ptr != nullptr) {
+            const uint32_t ci = atomicAdd(const_cast<uint32_t *>(&cl_ptr->miss_cnt), 1U);
+            if (ci < static_cast<uint32_t>(MFLASH_U_MAX_MISS_PER_LAYER)) {
+                cl_ptr->misses[ci] = CompactMissItem{static_cast<uint16_t>(b), static_cast<uint16_t>(p1), l1};
+            } else {
+                cl_ptr->overflow = 1U;
+            }
         }
-        d_cur_resolved_slots[idx1] = out_r1;
+        d_cur_resolved_slots[idx1] = r1;
         d_cur_resolved_lidxs[idx1] = l1;
     }
 }
@@ -684,13 +375,16 @@ __global__ void unified_classify_and_route_kernel(
 __global__ void unified_ring_doorbell_and_flush_bitmap_kernel(
     int q_idx,
     int bs,
+    uint32_t dram_slots_per_layer,
     uint32_t touched_words,
+    uint32_t hbm_touched_words,
     const int32_t *__restrict__ d_mode,
     const uint32_t *__restrict__ d_nvme_miss_count,
     const uint32_t *__restrict__ d_flush_pending,
-    const uint32_t *__restrict__ d_p1_woke_cpu,
     uint32_t *__restrict__ d_dram_touched_bits_layer,
     uint32_t *__restrict__ h_dram_touched_bits_layer,
+    uint32_t *__restrict__ d_hbm_touched_bits_layer,
+    uint32_t *__restrict__ h_hbm_touched_bits_layer,
     const int32_t *__restrict__ d_layer_blk_ids,
     const int32_t *__restrict__ req_slots,
     const int32_t *__restrict__ seq_lens,
@@ -700,47 +394,67 @@ __global__ void unified_ring_doorbell_and_flush_bitmap_kernel(
     uint32_t *__restrict__ d_layer_was_dirty,
     const uint32_t *__restrict__ d_tmp_hbm_cnt,
     const uint32_t *__restrict__ d_tmp_dram_cnt,
-    const uint32_t *__restrict__ d_tmp_spec_cnt,
     uint64_t *__restrict__ d_stat_hbm_hits,
     uint64_t *__restrict__ d_stat_dram_hits,
-    uint64_t *__restrict__ d_stat_spec_hits,
-    uint64_t *__restrict__ d_stat_gpu_bypass_steps
+    uint64_t *__restrict__ d_stat_gpu_bypass_steps,
+    CompactLayerCtrl *__restrict__ d_compact
 ) {
     const int mode = *d_mode;
-    if (mode == ROUTE_IDLE) return;
+    if (mode == CACHE_IDLE) return;
     const int tid = static_cast<int>(threadIdx.x);
     UnifiedLayerDoorbell *db = &d_doorbells[q_idx];
 
-    if ((mode == ROUTE_HBM_ONLY || mode == ROUTE_DIRECT_UVA) &&
+    if ((mode == CACHE_RESIDENT_L1 || mode == CACHE_RESIDENT_L1_L2) &&
+        (*d_nvme_miss_count == 0U) &&
+        (u_ld_volatile_sys_u32(&db->host_pt_dirty) == 0U) &&
         (d_flush_pending == nullptr || d_flush_pending[q_idx] == 0U)) {
+        if (d_hbm_touched_bits_layer != nullptr && hbm_touched_words > 0U) {
+            for (uint32_t w = static_cast<uint32_t>(tid); w < hbm_touched_words; w += blockDim.x) {
+                if (d_hbm_touched_bits_layer[w] != 0U) d_hbm_touched_bits_layer[w] = 0U;
+            }
+        }
         if (tid == 0) {
             d_layer_bypass[q_idx] = 1U;
             d_layer_was_dirty[q_idx] = 0U;
             d_stat_hbm_hits[q_idx] += static_cast<uint64_t>(d_tmp_hbm_cnt[q_idx]);
             d_stat_dram_hits[q_idx] += static_cast<uint64_t>(d_tmp_dram_cnt[q_idx]);
-            d_stat_spec_hits[q_idx] += static_cast<uint64_t>(d_tmp_spec_cnt[q_idx]);
             d_stat_gpu_bypass_steps[q_idx] += 1ULL;
         }
         return;
     }
 
     __shared__ uint32_t s_need_cpu;
+    __shared__ uint32_t s_skip_blk_copy;
+    CompactLayerCtrl *cl_ptr = (d_compact != nullptr) ? &d_compact[q_idx] : nullptr;
     if (tid == 0) {
         const uint32_t dirty = u_ld_volatile_sys_u32(&db->host_pt_dirty);
         d_layer_was_dirty[q_idx] = (dirty != 0U) ? 1U : 0U;
-        const bool need = (*d_nvme_miss_count > 0U) || (dirty != 0U) ||
-                          (d_flush_pending != nullptr && d_flush_pending[q_idx] != 0U) ||
-                          (d_p1_woke_cpu != nullptr && d_p1_woke_cpu[q_idx] != 0U);
+        const bool flush_pending = (d_flush_pending != nullptr && d_flush_pending[q_idx] != 0U);
+        const bool need = (*d_nvme_miss_count > 0U) || (dirty != 0U) || flush_pending;
         s_need_cpu = need ? 1U : 0U;
+        const bool compact_ok = !flush_pending && (dirty == 0U) &&
+                                (dram_slots_per_layer > 0U) && (cl_ptr != nullptr) &&
+                                (cl_ptr->overflow == 0U) &&
+                                (cl_ptr->miss_cnt <= static_cast<uint32_t>(MFLASH_U_MAX_MISS_PER_LAYER));
+        s_skip_blk_copy = compact_ok ? 1U : 0U;
+        if (cl_ptr != nullptr) {
+            cl_ptr->gpu_compact_eligible = compact_ok ? 1U : 0U;
+            cl_ptr->hbm_hits = d_tmp_hbm_cnt[q_idx];
+            cl_ptr->dram_hits = d_tmp_dram_cnt[q_idx];
+        }
     }
     __syncthreads();
 
     if (s_need_cpu == 0U) {
+        if (d_hbm_touched_bits_layer != nullptr && hbm_touched_words > 0U) {
+            for (uint32_t w = static_cast<uint32_t>(tid); w < hbm_touched_words; w += blockDim.x) {
+                if (d_hbm_touched_bits_layer[w] != 0U) d_hbm_touched_bits_layer[w] = 0U;
+            }
+        }
         if (tid == 0) {
             d_layer_bypass[q_idx] = 1U;
             d_stat_hbm_hits[q_idx] += static_cast<uint64_t>(d_tmp_hbm_cnt[q_idx]);
             d_stat_dram_hits[q_idx] += static_cast<uint64_t>(d_tmp_dram_cnt[q_idx]);
-            d_stat_spec_hits[q_idx] += static_cast<uint64_t>(d_tmp_spec_cnt[q_idx]);
             d_stat_gpu_bypass_steps[q_idx] += 1ULL;
         }
         return;
@@ -755,6 +469,12 @@ __global__ void unified_ring_doorbell_and_flush_bitmap_kernel(
             h_dram_touched_bits_layer[w] = (val != 0U) ? atomicExch(&d_dram_touched_bits_layer[w], 0U) : 0U;
         }
     }
+    if (d_hbm_touched_bits_layer != nullptr && h_hbm_touched_bits_layer != nullptr && hbm_touched_words > 0U) {
+        for (uint32_t w = static_cast<uint32_t>(tid); w < hbm_touched_words; w += blockDim.x) {
+            const uint32_t val = d_hbm_touched_bits_layer[w];
+            h_hbm_touched_bits_layer[w] = (val != 0U) ? atomicExch(&d_hbm_touched_bits_layer[w], 0U) : 0U;
+        }
+    }
 
     if (tid == 0) {
         d_layer_seq[q_idx] += 1ULL;
@@ -766,11 +486,13 @@ __global__ void unified_ring_doorbell_and_flush_bitmap_kernel(
         db->req_slots[tid] = req_slots[tid];
         db->seq_lens[tid] = seq_lens[tid];
     }
-    for (int b = 0; b < bs; ++b) {
-        int32_t *db_dst = &db->blk_ids[static_cast<size_t>(b) * MFLASH_U_TOPK_BLKS];
-        const int32_t *src = d_layer_blk_ids + (static_cast<size_t>(q_idx) * MFLASH_U_MAX_BS + static_cast<size_t>(b)) * MFLASH_U_TOPK_BLKS;
-        for (int j = tid; j < MFLASH_U_TOPK_BLKS; j += 256) {
-            db_dst[j] = src[j];
+    if (s_skip_blk_copy == 0U) {
+        for (int b = 0; b < bs; ++b) {
+            int32_t *db_dst = &db->blk_ids[static_cast<size_t>(b) * MFLASH_U_TOPK_BLKS];
+            const int32_t *src = d_layer_blk_ids + (static_cast<size_t>(q_idx) * MFLASH_U_MAX_BS + static_cast<size_t>(b)) * MFLASH_U_TOPK_BLKS;
+            for (int j = tid; j < MFLASH_U_TOPK_BLKS; j += 256) {
+                db_dst[j] = src[j];
+            }
         }
     }
     __syncthreads();
@@ -784,10 +506,8 @@ __global__ void unified_wait_and_patch_pt_kernel(
     int q_idx,
     int bs,
     uint32_t max_logical_blks,
-    int is_la_fp8_staged,
     const int32_t *__restrict__ d_mode,
     const uint32_t *__restrict__ d_layer_bypass,
-    const uint32_t *__restrict__ d_layer_was_dirty,
     const uint64_t *__restrict__ d_layer_seq,
     UnifiedLayerDoorbell *__restrict__ d_doorbells,
     uint64_t *__restrict__ d_wait_ns,
@@ -799,9 +519,10 @@ __global__ void unified_wait_and_patch_pt_kernel(
     uint32_t *__restrict__ d_cur_miss_src,
     uint32_t *__restrict__ d_cur_resolved_slots,
     int32_t *__restrict__ d_page_table,
-    uint32_t *__restrict__ d_flush_pending
+    uint32_t *__restrict__ d_flush_pending,
+    const CompactLayerCtrl *__restrict__ d_compact
 ) {
-    if (*d_mode == ROUTE_IDLE) return;
+    if (*d_mode == CACHE_IDLE) return;
     const int b = static_cast<int>(blockIdx.x);
     if (b >= bs) return;
     const int tid = static_cast<int>(threadIdx.x);
@@ -825,7 +546,7 @@ __global__ void unified_wait_and_patch_pt_kernel(
         constexpr uint64_t kMaxNs = 20000000000ULL;
         while (u_ld_volatile_sys_u64(ready_ptr) < target) {
             if (u_read_globaltimer_ns() - t0 > kMaxNs) {
-                *d_timeout_flag = 1U;
+                u_st_volatile_sys_u32(d_timeout_flag, 1U);
                 db->timeout_flag = 1U;
                 s_timed_out = 1U;
                 break;
@@ -834,13 +555,20 @@ __global__ void unified_wait_and_patch_pt_kernel(
         if (s_timed_out == 0U) {
             const uint64_t t1 = u_read_globaltimer_ns();
             __threadfence_system();
-            const uint32_t mc_val = u_ld_volatile_sys_u32(&db->miss_count);
-            s_mc = mc_val;
-            if (b == 0) {
-                d_wait_ns[q_idx] += (t1 - t0);
-                d_steps[q_idx] += 1ULL;
-                *d_cur_miss_count = mc_val;
-                if (d_flush_pending) d_flush_pending[q_idx] = 0U;
+            if (u_ld_volatile_sys_u32(&db->timeout_flag) != 0U || u_ld_volatile_sys_u32(d_timeout_flag) != 0U) {
+                u_st_volatile_sys_u32(d_timeout_flag, 1U);
+                s_timed_out = 1U;
+                s_mc = 0U;
+                if (b == 0) *d_cur_miss_count = 0U;
+            } else {
+                const uint32_t mc_val = u_ld_volatile_sys_u32(&db->miss_count);
+                s_mc = mc_val;
+                if (b == 0) {
+                    d_wait_ns[q_idx] += (t1 - t0);
+                    d_steps[q_idx] += 1ULL;
+                    *d_cur_miss_count = mc_val;
+                    if (d_flush_pending) d_flush_pending[q_idx] = 0U;
+                }
             }
         } else {
             s_mc = 0U;
@@ -853,22 +581,28 @@ __global__ void unified_wait_and_patch_pt_kernel(
         return;
     }
 
-    const uint32_t cnt_b = db->valid_blk_counts[b];
-    if (tid == 0) d_cur_valid_counts[b] = cnt_b;
-    const bool preserve_spec = (is_la_fp8_staged != 0) && (d_layer_was_dirty != nullptr && d_layer_was_dirty[q_idx] == 0U);
-    for (uint32_t j = static_cast<uint32_t>(tid); j < cnt_b; j += 256U) {
-        const size_t idx = static_cast<size_t>(b) * MFLASH_U_TOPK_BLKS + j;
-        const uint32_t cur = d_cur_resolved_slots[idx];
-        const bool is_staged_spec = (cur != 0xFFFFFFFFU) && (cur != MFLASH_U_TAIL_COMPLETED_SLOT) &&
-                                    ((cur & MFLASH_U_SRC_TAG_SPEC_HBM_BIT) != 0U);
-        if (!preserve_spec || !is_staged_spec) {
+    const CompactLayerCtrl *cl_ptr = (d_compact != nullptr) ? &d_compact[q_idx] : nullptr;
+    const bool is_compact = (cl_ptr != nullptr && cl_ptr->use_compact != 0U);
+    const uint32_t gtid = static_cast<uint32_t>(b) * 256U + static_cast<uint32_t>(tid);
+    const uint32_t gstride = static_cast<uint32_t>(bs) * 256U;
+
+    if (is_compact) {
+        const uint32_t rcnt = cl_ptr->resolved_cnt;
+        for (uint32_t i = gtid; i < rcnt; i += gstride) {
+            const CompactResolvedSlot crs = cl_ptr->resolved[i];
+            const size_t idx = static_cast<size_t>(crs.b) * MFLASH_U_TOPK_BLKS + static_cast<size_t>(crs.pos);
+            d_cur_resolved_slots[idx] = crs.resolved_slot;
+        }
+    } else {
+        const uint32_t cnt_b = db->valid_blk_counts[b];
+        if (tid == 0) d_cur_valid_counts[b] = cnt_b;
+        for (uint32_t j = static_cast<uint32_t>(tid); j < cnt_b; j += 256U) {
+            const size_t idx = static_cast<size_t>(b) * MFLASH_U_TOPK_BLKS + j;
             d_cur_resolved_slots[idx] = db->resolved_slots[idx];
         }
     }
 
     const uint32_t mc = s_mc;
-    const uint32_t gtid = static_cast<uint32_t>(b) * 256U + static_cast<uint32_t>(tid);
-    const uint32_t gstride = static_cast<uint32_t>(bs) * 256U;
     for (uint32_t i = gtid; i < mc; i += gstride) {
         d_cur_miss_dst[i] = db->miss_dst_slots[i];
         d_cur_miss_src[i] = db->miss_src_tags[i];
@@ -894,12 +628,17 @@ __global__ void unified_scatter_to_hbm_kernel(
     const uint32_t *__restrict__ d_cur_miss_src,
     const uint4 *__restrict__ d_staging_bank,
     const uint4 *__restrict__ d_dram_pool,
-    const uint4 *__restrict__ d_spec_hbm_bank,
     uint4 *__restrict__ d_hbm_pool
 ) {
-    if (*d_mode == ROUTE_IDLE || (d_timeout_flag != nullptr && *d_timeout_flag != 0U)) return;
+    if (*d_mode == CACHE_IDLE) return;
     const uint32_t mc = *d_cur_miss_count;
-    if (mc == 0U) return;
+    if (mc == 0U || static_cast<uint32_t>(blockIdx.x) >= mc) return;
+    __shared__ uint32_t s_to;
+    if (threadIdx.x == 0) {
+        s_to = (d_timeout_flag != nullptr && u_ld_volatile_sys_u32(d_timeout_flag) != 0U) ? 1U : 0U;
+    }
+    __syncthreads();
+    if (s_to != 0U) return;
     const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
     const uint32_t gstride = static_cast<uint32_t>(gridDim.x);
     uint32_t blk = static_cast<uint32_t>(blockIdx.x);
@@ -907,9 +646,6 @@ __global__ void unified_scatter_to_hbm_kernel(
     auto get_src = [&](uint32_t tag) -> const uint4 * {
         if ((tag & MFLASH_U_SRC_TAG_DRAM_BIT) && d_dram_pool != nullptr) {
             return d_dram_pool + static_cast<size_t>(tag & MFLASH_U_SRC_TAG_MASK) * 256ULL;
-        }
-        if ((tag & MFLASH_U_SRC_TAG_SPEC_HBM_BIT) && d_spec_hbm_bank != nullptr) {
-            return d_spec_hbm_bank + static_cast<size_t>(tag & MFLASH_U_SRC_TAG_MASK) * 256ULL;
         }
         return d_staging_bank + static_cast<size_t>(tag & MFLASH_U_SRC_TAG_MASK) * 256ULL;
     };
@@ -944,7 +680,6 @@ __global__ void unified_filter_uva_work_if_dirty_kernel(
     }
 }
 
-template <int32_t Fmt>
 __global__ void unified_pack_and_tail_kernel(
     int q_idx,
     int stride,
@@ -956,17 +691,15 @@ __global__ void unified_pack_and_tail_kernel(
     UnifiedLayerDoorbell *__restrict__ d_doorbells,
     const uint32_t *__restrict__ d_cur_valid_counts,
     const uint32_t *__restrict__ d_cur_resolved_slots,
-    const int32_t *__restrict__ d_cur_resolved_lidxs,
     uint8_t *__restrict__ d_hbm_pool,
     const uint8_t *__restrict__ d_dram_pool,
-    const uint8_t *__restrict__ d_spec_hbm_bank,
     const uint8_t *__restrict__ d_staging_bank,
-    __half *__restrict__ d_logical_scales,
     uint8_t *__restrict__ d_tail_kv,
     int32_t *__restrict__ d_page_table,
     const int32_t *__restrict__ d_req_base_blk,
     uint32_t *__restrict__ d_decode_free_head,
     const uint32_t *__restrict__ d_decode_free_pool,
+    PtDelta *__restrict__ d_decode_allocs,
     const uint8_t *__restrict__ k_new_fp8,
     const uint8_t *__restrict__ v_new_fp8,
     const int32_t *__restrict__ req_slots,
@@ -986,7 +719,7 @@ __global__ void unified_pack_and_tail_kernel(
     const int blk_idx = static_cast<int>(blockIdx.y);
     const int mode = *d_mode;
 
-    if (mode == ROUTE_IDLE) {
+    if (mode == CACHE_IDLE) {
         if (blk_idx == 0) {
             if (tid == 0) valid_counts[b] = 1;
             const size_t base = static_cast<size_t>(b) * static_cast<size_t>(stride) * 512ULL;
@@ -1012,59 +745,6 @@ __global__ void unified_pack_and_tail_kernel(
 
         __syncthreads();
 
-        // Sym-INT4 2K dequantization path (for STAGING or fallback DRAM when was_dirty != 0)
-        if constexpr (Fmt == FMT_SYM_INT4_2K) {
-            if (slot != MFLASH_U_TAIL_COMPLETED_SLOT && ((slot & MFLASH_U_SRC_TAG_DRAM_BIT) != 0U || (slot & MFLASH_U_SRC_TAG_STAGING_BIT) != 0U)) {
-                const uint32_t off_2k = slot & MFLASH_U_SRC_TAG_MASK;
-                const uint8_t *src_2k = ((slot & MFLASH_U_SRC_TAG_DRAM_BIT) != 0U)
-                    ? (d_dram_pool + static_cast<size_t>(off_2k) * MFLASH_U_INT4_BLOCK_BYTES)
-                    : (d_staging_bank + static_cast<size_t>(off_2k) * MFLASH_U_INT4_BLOCK_BYTES);
-                const int32_t lidx = d_cur_resolved_lidxs[item_idx];
-                __shared__ float s_sc[16];
-                if (tid < 128) {
-                    reinterpret_cast<uint4 *>(s_blk)[tid] = reinterpret_cast<const uint4 *>(src_2k)[tid];
-                }
-                if (tid < 16 && lidx >= 0) {
-                    const size_t sc_idx =
-                        (static_cast<size_t>(q_idx) * static_cast<size_t>(max_logical_blks) + static_cast<size_t>(lidx)) *
-                            MFLASH_U_INT4_SCALES_PER_BLK +
-                        static_cast<size_t>(tid);
-                    s_sc[tid] = __half2float(d_logical_scales[sc_idx]);
-                }
-                __syncthreads();
-
-                const int v = tid >> 4;
-                const int g = tid & 15;
-                const int t = v >> 2;
-                const int is_v = (v >> 1) & 1;
-                const int h = v & 1;
-                const float sc = s_sc[v];
-                const int q_byte_off = tid * 8;
-                uint16_t bf_out[16];
-                #pragma unroll
-                for (int j = 0; j < 8; ++j) {
-                    const uint8_t p = s_blk[q_byte_off + j];
-                    const int lo = static_cast<int>(p & 0xFU) - 8;
-                    const int hi = static_cast<int>((p >> 4) & 0xFU) - 8;
-                    __nv_bfloat16 b0 = __float2bfloat16_rn(static_cast<float>(lo) * sc);
-                    __nv_bfloat16 b1 = __float2bfloat16_rn(static_cast<float>(hi) * sc);
-                    bf_out[j * 2 + 0] = *reinterpret_cast<uint16_t *>(&b0);
-                    bf_out[j * 2 + 1] = *reinterpret_cast<uint16_t *>(&b1);
-                }
-                const size_t hd_off = static_cast<size_t>(h) * 256ULL + static_cast<size_t>(g) * 16ULL;
-                uint16_t *dst_ptr = (is_v == 0 ? packed_k_bf16 : packed_v_bf16) +
-                    (static_cast<size_t>(b) * static_cast<size_t>(stride) +
-                     static_cast<size_t>(blk_idx) * 4ULL + static_cast<size_t>(t)) * 512ULL +
-                    hd_off;
-                uint4 u0, u1;
-                memcpy(&u0, &bf_out[0], 16);
-                memcpy(&u1, &bf_out[8], 16);
-                reinterpret_cast<uint4 *>(dst_ptr)[0] = u0;
-                reinterpret_cast<uint4 *>(dst_ptr)[1] = u1;
-                return;
-            }
-        }
-
         if (slot == MFLASH_U_TAIL_COMPLETED_SLOT) {
             const int r_slot = req_slots[b];
             const uint8_t *tail_blk = d_tail_kv + (static_cast<size_t>(r_slot) * MFLASH_U_NUM_QSA_LAYERS + static_cast<size_t>(q_idx)) * 4096ULL;
@@ -1080,10 +760,6 @@ __global__ void unified_pack_and_tail_kernel(
         } else if ((slot & MFLASH_U_SRC_TAG_DRAM_BIT) != 0U) {
             const uint4 *src = reinterpret_cast<const uint4 *>(
                 d_dram_pool + static_cast<size_t>(slot & MFLASH_U_SRC_TAG_MASK) * 4096ULL);
-            reinterpret_cast<uint4 *>(s_blk)[tid] = src[tid];
-        } else if ((slot & MFLASH_U_SRC_TAG_SPEC_HBM_BIT) != 0U) {
-            const uint4 *src = reinterpret_cast<const uint4 *>(
-                d_spec_hbm_bank + static_cast<size_t>(slot & MFLASH_U_SRC_TAG_MASK) * 4096ULL);
             reinterpret_cast<uint4 *>(s_blk)[tid] = src[tid];
         } else if ((slot & MFLASH_U_SRC_TAG_STAGING_BIT) != 0U) {
             const uint4 *src = reinterpret_cast<const uint4 *>(
@@ -1157,40 +833,12 @@ __global__ void unified_pack_and_tail_kernel(
 
     if (tail_idx == 3) {
         const int32_t lidx = d_req_base_blk[r_slot] + (pos >> 2);
-        if constexpr (Fmt == FMT_SYM_INT4_2K) {
-            if (d_logical_scales != nullptr && lidx >= 0 && static_cast<uint32_t>(lidx) < max_logical_blks) {
-                uint8_t tmp_q[8];
-                __half *sc_dst = d_logical_scales +
-                    (static_cast<size_t>(q_idx) * static_cast<size_t>(max_logical_blks) + static_cast<size_t>(lidx)) *
-                        MFLASH_U_INT4_SCALES_PER_BLK;
-                const int v = tid >> 4;
-                const int g = tid & 15;
-                const int t = v >> 2;
-                const int is_v = (v >> 1) & 1;
-                const int h = v & 1;
-                const size_t blk_base = static_cast<size_t>(t) * 1024ULL + static_cast<size_t>(is_v) * 512ULL +
-                                        static_cast<size_t>(h) * 256ULL + static_cast<size_t>(g) * 16ULL;
-                float amax = 0.0f;
-                #pragma unroll
-                for (int i = 0; i < 16; ++i) {
-                    uint16_t bf_bits = s_lut[s_blk[blk_base + static_cast<size_t>(i)]];
-                    __nv_bfloat16 bf = *reinterpret_cast<__nv_bfloat16 *>(&bf_bits);
-                    amax = fmaxf(amax, fabsf(__bfloat162float(bf)));
-                }
-                for (int mask = 8; mask > 0; mask >>= 1) {
-                    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFU, amax, mask, 16));
-                }
-                const float sc = fmaxf(amax / 7.0f, 1e-8f);
-                const __half h_sc = __float2half_rn(sc);
-                if (g == 0) sc_dst[v] = h_sc;
-                (void)tmp_q;
-            }
-        }
-
-        if (mode == ROUTE_HBM_ONLY || mode == ROUTE_DIRECT_UVA) {
+        if (mode == CACHE_RESIDENT_L1 || mode == CACHE_RESIDENT_L1_L2) {
             __shared__ uint32_t s_new_slot;
+            __shared__ uint32_t s_fidx;
             if (tid == 0) {
                 const uint32_t fidx = atomicAdd(&d_decode_free_head[q_idx], 1U);
+                s_fidx = fidx;
                 s_new_slot = (fidx < decode_free_per_layer)
                     ? d_decode_free_pool[static_cast<size_t>(q_idx) * MFLASH_U_MAX_DECODE_FREE + fidx]
                     : 0xFFFFFFFFU;
@@ -1202,12 +850,16 @@ __global__ void unified_pack_and_tail_kernel(
                 if (tid == 0 && lidx >= 0 && static_cast<uint32_t>(lidx) < max_logical_blks) {
                     d_page_table[static_cast<size_t>(q_idx) * static_cast<size_t>(max_logical_blks) + static_cast<size_t>(lidx)] =
                         static_cast<int32_t>(s_new_slot);
+                    if (d_decode_allocs != nullptr && s_fidx < decode_free_per_layer) {
+                        d_decode_allocs[static_cast<size_t>(q_idx) * MFLASH_U_MAX_DECODE_FREE + s_fidx] =
+                            PtDelta{lidx, static_cast<int32_t>(s_new_slot)};
+                    }
                 }
                 return;
             }
         }
 
-        // ROUTE_TRITIER_SPILL (or decode_free_pool overflow fallback): send 4 KiB FP8 to CPU Doorbell flush ring
+        // CACHE_SPILL_NVME (or decode_free_pool overflow fallback): send 4 KiB FP8 to CPU Doorbell flush ring
         UnifiedLayerDoorbell *db = &d_doorbells[q_idx];
         reinterpret_cast<uint4 *>(db->flush_data[b])[tid] = reinterpret_cast<const uint4 *>(s_blk)[tid];
         __syncthreads();
@@ -1229,12 +881,731 @@ __global__ void unified_timestamp_kernel(
     uint64_t *__restrict__ d_t0_ns,
     uint64_t *__restrict__ d_wait_ns
 ) {
-    if (*d_mode == ROUTE_IDLE) return;
+    if (*d_mode == CACHE_IDLE) return;
     const uint64_t now = u_read_globaltimer_ns();
     if (!is_after) {
         d_t0_ns[q_idx] = now;
     } else {
         d_wait_ns[q_idx] += (now - d_t0_ns[q_idx]);
+    }
+}
+
+// ======================== DFlash2 Speculative Verify & Commit Kernels ========================
+
+constexpr uint32_t MFLASH_U_MAX_VERIFY_K = 16U;
+constexpr uint32_t MFLASH_U_MAX_VERIFY_ROWS = 1024U;
+constexpr uint32_t MFLASH_U_MAX_VERIFY_DEDUP = 16384U;
+constexpr uint32_t MFLASH_U_DEFAULT_VERIFY_SCRATCH_SLOTS = 16384U;
+constexpr uint32_t MFLASH_U_VERIFY_DEDUP_EMPTY = 0xFFFFFFFFU;
+constexpr uint32_t MFLASH_U_VERIFY_DEDUP_PENDING = 0xFFFFFFFEU;
+constexpr uint32_t MFLASH_U_VERIFY_SCRATCH_BIT = 0x40000000U;
+constexpr uint32_t MFLASH_U_VERIFY_MISS_SLOT_BIT = 0x10000000U;
+constexpr uint32_t MFLASH_U_VERIFY_FLUSH_CAP = 512U;
+
+struct alignas(64) VerifyFlushEntry {
+    volatile uint64_t seq;
+    int32_t req_slot;
+    int32_t bid;
+    uint8_t pad[48];
+    alignas(16) uint8_t fp8_blk[MFLASH_U_FP8_BLOCK_BYTES];
+};
+
+struct alignas(64) VerifyFlushLayerRing {
+    uint64_t flush_head;
+    uint8_t pad[56];
+    VerifyFlushEntry entries[MFLASH_U_VERIFY_FLUSH_CAP];
+};
+
+struct alignas(64) VerifyMissDoorbell {
+    volatile uint64_t posted_seq;
+    volatile uint64_t ready_seq;
+    volatile uint32_t miss_cnt;
+    volatile uint32_t overflow_flag;
+    volatile uint32_t timeout_flag;
+    uint32_t pad[3];
+    alignas(16) int32_t miss_lidx[MFLASH_U_MAX_MISS_PER_LAYER];
+    alignas(16) uint32_t miss_resolved[MFLASH_U_MAX_MISS_PER_LAYER];
+};
+
+__global__ void unified_verify_save_kv_kernel(
+    int q_idx,
+    int K,
+    uint32_t num_qsa_layers,
+    uint32_t max_verify_k,
+    const int32_t *__restrict__ d_mode,
+    const int32_t *__restrict__ d_req_slots,
+    const uint8_t *__restrict__ k_new_fp8,
+    const uint8_t *__restrict__ v_new_fp8,
+    uint8_t *__restrict__ d_verify_kv
+) {
+    if (*d_mode == CACHE_IDLE) return;
+    const int r = static_cast<int>(blockIdx.x);
+    const int b = r / K;
+    const int k_off = r - b * K;
+    const int r_slot = d_req_slots[b];
+    if (r_slot <= 0 || r_slot >= MFLASH_U_MAX_BS || static_cast<uint32_t>(k_off) >= max_verify_k) return;
+
+    const int tid = static_cast<int>(threadIdx.x);
+    uint8_t *dst = d_verify_kv +
+        ((static_cast<size_t>(r_slot) * static_cast<size_t>(num_qsa_layers) + static_cast<size_t>(q_idx)) *
+         static_cast<size_t>(max_verify_k) + static_cast<size_t>(k_off)) * 1024ULL;
+    const uint8_t *kn = k_new_fp8 + static_cast<size_t>(r) * 512ULL;
+    const uint8_t *vn = v_new_fp8 + static_cast<size_t>(r) * 512ULL;
+    for (int e = tid; e < 512; e += 256) {
+        dst[e] = kn[e];
+        dst[512 + e] = vn[e];
+    }
+}
+
+__global__ void unified_verify_clear_dedup_kernel(
+    int q_idx,
+    uint32_t max_logical_blks,
+    const int32_t *__restrict__ d_mode,
+    const UnifiedLayerDoorbell *__restrict__ d_doorbells,
+    VerifyMissDoorbell *__restrict__ d_verify_miss_db,
+    uint32_t *__restrict__ d_verify_dedup_slot,
+    const int32_t *__restrict__ d_verify_dedup_lidxs,
+    uint32_t *__restrict__ d_verify_dedup_cnt,
+    uint32_t *__restrict__ d_verify_dram_cnt,
+    uint32_t *__restrict__ d_verify_miss_cnt,
+    uint32_t *__restrict__ d_verify_aborted,
+    uint32_t *__restrict__ d_verify_force_cpu,
+    uint32_t *__restrict__ d_tmp_hbm_cnt,
+    uint32_t *__restrict__ d_tmp_dram_cnt
+) {
+    if (*d_mode == CACHE_IDLE) return;
+    const int tid = static_cast<int>(threadIdx.x);
+    uint32_t *dedup_layer = d_verify_dedup_slot + static_cast<size_t>(q_idx) * static_cast<size_t>(max_logical_blks);
+    const uint32_t prev_cnt = d_verify_dedup_cnt[q_idx];
+    if (prev_cnt > MFLASH_U_MAX_VERIFY_DEDUP) {
+        for (uint32_t i = static_cast<uint32_t>(tid); i < max_logical_blks; i += blockDim.x) {
+            dedup_layer[i] = MFLASH_U_VERIFY_DEDUP_EMPTY;
+        }
+    } else {
+        const int32_t *lidx_layer = d_verify_dedup_lidxs + static_cast<size_t>(q_idx) * MFLASH_U_MAX_VERIFY_DEDUP;
+        for (uint32_t i = static_cast<uint32_t>(tid); i < prev_cnt; i += blockDim.x) {
+            const int32_t lidx = lidx_layer[i];
+            if (lidx >= 0 && static_cast<uint32_t>(lidx) < max_logical_blks) {
+                dedup_layer[lidx] = MFLASH_U_VERIFY_DEDUP_EMPTY;
+            }
+        }
+    }
+    if (tid == 0) {
+        d_verify_dedup_cnt[q_idx] = 0U;
+        d_verify_dram_cnt[q_idx] = 0U;
+        d_verify_miss_cnt[q_idx] = 0U;
+        d_verify_aborted[q_idx] = 0U;
+        if (d_tmp_hbm_cnt != nullptr) d_tmp_hbm_cnt[q_idx] = 0U;
+        if (d_tmp_dram_cnt != nullptr) d_tmp_dram_cnt[q_idx] = 0U;
+        VerifyMissDoorbell *vdb = &d_verify_miss_db[q_idx];
+        vdb->miss_cnt = 0U;
+        vdb->overflow_flag = 0U;
+        vdb->timeout_flag = 0U;
+        const bool dirty = (u_ld_volatile_sys_u32(&d_doorbells[q_idx].host_pt_dirty) != 0U);
+        d_verify_force_cpu[q_idx] = dirty ? 1U : 0U;
+    }
+}
+
+__global__ void unified_verify_classify_kernel(
+    int q_idx,
+    int K,
+    int k_stride,
+    uint32_t max_logical_blks,
+    const int32_t *__restrict__ d_mode,
+    const int32_t *__restrict__ d_topk_bids,
+    const int32_t *__restrict__ d_req_slots,
+    const int32_t *__restrict__ d_row_seq_lens,
+    const int32_t *__restrict__ d_req_base_blk,
+    const int32_t *__restrict__ d_page_table,
+    uint32_t *__restrict__ d_verify_dedup_slot,
+    int32_t *__restrict__ d_verify_dedup_lidxs,
+    uint32_t *__restrict__ d_verify_dedup_cnt,
+    int32_t *__restrict__ d_verify_row_bids,
+    uint32_t *__restrict__ d_verify_row_valid_counts,
+    uint32_t *__restrict__ d_tmp_hbm_cnt
+) {
+    if (*d_mode == CACHE_IDLE) return;
+    const int r = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int b = r / K;
+    const int r_slot = d_req_slots[b];
+    const int slen = d_row_seq_lens[r];
+    if (r_slot <= 0 || r_slot >= MFLASH_U_MAX_BS || slen <= 0) {
+        if (tid == 0) d_verify_row_valid_counts[r] = 0U;
+        return;
+    }
+    const int32_t base = d_req_base_blk[r_slot];
+    if (base < 0) {
+        if (tid == 0) d_verify_row_valid_counts[r] = 0U;
+        return;
+    }
+
+    const int slen0 = d_row_seq_lens[b * K];
+    const int P_b = (slen0 > 0) ? (slen0 - 1) : 0;
+    const int32_t F = P_b >> 2;
+    const int32_t C = slen >> 2;
+
+    const int32_t *row_in = d_topk_bids + static_cast<size_t>(r) * static_cast<size_t>(k_stride);
+    const int j0 = tid;
+    const int j1 = tid + 256;
+    const int32_t bid0 = (j0 < k_stride) ? row_in[j0] : -1;
+    const int32_t bid1 = (j1 < k_stride) ? row_in[j1] : -1;
+    const bool v0 = (bid0 >= 0 && bid0 < C);
+    const bool v1 = (bid1 >= 0 && bid1 < C);
+
+    __shared__ uint16_t s_v0[8], s_v1[8];
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const uint32_t below = (lane == 0) ? 0U : ((1U << lane) - 1U);
+    const uint32_t mv0 = __ballot_sync(0xFFFFFFFFU, v0);
+    const uint32_t mv1 = __ballot_sync(0xFFFFFFFFU, v1);
+    const int wv0 = __popc(mv0 & below);
+    const int wv1 = __popc(mv1 & below);
+    if (lane == 31) {
+        s_v0[warp] = static_cast<uint16_t>(__popc(mv0));
+        s_v1[warp] = static_cast<uint16_t>(__popc(mv1));
+    }
+    __syncthreads();
+    if (tid == 0) {
+        uint16_t av = 0U;
+        for (int w = 0; w < 8; ++w) { uint16_t t = s_v0[w]; s_v0[w] = av; av += t; }
+        for (int w = 0; w < 8; ++w) { uint16_t t = s_v1[w]; s_v1[w] = av; av += t; }
+        d_verify_row_valid_counts[r] = static_cast<uint32_t>(av);
+    }
+    __syncthreads();
+
+    int32_t *row_out = d_verify_row_bids + static_cast<size_t>(r) * MFLASH_U_TOPK_BLKS;
+    const int32_t *pt_layer = d_page_table + static_cast<size_t>(q_idx) * static_cast<size_t>(max_logical_blks);
+    uint32_t *dedup_layer = d_verify_dedup_slot + static_cast<size_t>(q_idx) * static_cast<size_t>(max_logical_blks);
+    int32_t *lidx_layer = d_verify_dedup_lidxs + static_cast<size_t>(q_idx) * MFLASH_U_MAX_VERIFY_DEDUP;
+
+    const bool is_anchor_row = ((r % K) == 0);
+    auto maybe_enqueue_hist = [&](int32_t bid) -> uint32_t {
+        if (bid >= F) return 0U;
+        const int32_t lidx = base + bid;
+        if (lidx < 0 || static_cast<uint32_t>(lidx) >= max_logical_blks) return 0U;
+        const int32_t pte = pt_layer[lidx];
+        const bool clean_hbm = (pte >= 0 && (pte & MFLASH_U_PTE_TIER_DRAM_BIT) == 0);
+        if (clean_hbm) return is_anchor_row ? 1U : 0U;
+        if (atomicCAS(&dedup_layer[lidx], MFLASH_U_VERIFY_DEDUP_EMPTY, MFLASH_U_VERIFY_DEDUP_PENDING) ==
+            MFLASH_U_VERIFY_DEDUP_EMPTY) {
+            const uint32_t ui = atomicAdd(&d_verify_dedup_cnt[q_idx], 1U);
+            if (ui < MFLASH_U_MAX_VERIFY_DEDUP) {
+                lidx_layer[ui] = lidx;
+            }
+        }
+        return 0U;
+    };
+
+    uint32_t local_hbm = 0U;
+    if (v0) {
+        const uint32_t p0 = static_cast<uint32_t>(s_v0[warp]) + static_cast<uint32_t>(wv0);
+        if (p0 < static_cast<uint32_t>(MFLASH_U_TOPK_BLKS)) {
+            row_out[p0] = bid0;
+        }
+        local_hbm += maybe_enqueue_hist(bid0);
+    }
+    if (v1) {
+        const uint32_t p1 = static_cast<uint32_t>(s_v1[warp]) + static_cast<uint32_t>(wv1);
+        if (p1 < static_cast<uint32_t>(MFLASH_U_TOPK_BLKS)) {
+            row_out[p1] = bid1;
+        }
+        local_hbm += maybe_enqueue_hist(bid1);
+    }
+    if (d_tmp_hbm_cnt != nullptr && is_anchor_row) {
+        for (int off = 16; off > 0; off >>= 1) {
+            local_hbm += __shfl_down_sync(0xFFFFFFFFU, local_hbm, off);
+        }
+        __shared__ uint32_t s_hbm_w[8];
+        if (lane == 0) s_hbm_w[warp] = local_hbm;
+        __syncthreads();
+        if (tid == 0) {
+            uint32_t tot_hbm = 0U;
+            for (int w = 0; w < 8; ++w) tot_hbm += s_hbm_w[w];
+            if (tot_hbm > 0U) atomicAdd(&d_tmp_hbm_cnt[q_idx], tot_hbm);
+        }
+    }
+}
+
+__global__ void unified_verify_route_uniq_kernel(
+    int q_idx,
+    uint32_t max_logical_blks,
+    uint32_t dram_slots_per_layer,
+    uint32_t verify_dram_hbm_slots,
+    const int32_t *__restrict__ d_mode,
+    const uint32_t *__restrict__ d_verify_force_cpu,
+    const int32_t *__restrict__ d_page_table,
+    uint32_t *__restrict__ d_verify_dedup_slot,
+    const int32_t *__restrict__ d_verify_dedup_lidxs,
+    const uint32_t *__restrict__ d_verify_dedup_cnt,
+    UnifiedDramWorkItem *__restrict__ d_verify_dram_worklist,
+    uint32_t *__restrict__ d_verify_dram_cnt,
+    uint32_t *__restrict__ d_verify_miss_cnt,
+    VerifyMissDoorbell *__restrict__ d_verify_miss_db,
+    uint32_t *__restrict__ d_tmp_dram_cnt
+) {
+    if (*d_mode == CACHE_IDLE) return;
+    const uint32_t raw_cnt = d_verify_dedup_cnt[q_idx];
+    const uint32_t n_uniq = (raw_cnt < MFLASH_U_MAX_VERIFY_DEDUP) ? raw_cnt : MFLASH_U_MAX_VERIFY_DEDUP;
+    VerifyMissDoorbell *vdb = &d_verify_miss_db[q_idx];
+    const bool force_cpu = (d_verify_force_cpu[q_idx] != 0U);
+    if (raw_cnt > MFLASH_U_MAX_VERIFY_DEDUP && blockIdx.x == 0 && threadIdx.x == 0) {
+        vdb->overflow_flag = 1U;
+    }
+    if (n_uniq == 0U) return;
+
+    const int32_t *pt_layer = d_page_table + static_cast<size_t>(q_idx) * static_cast<size_t>(max_logical_blks);
+    uint32_t *dedup_layer = d_verify_dedup_slot + static_cast<size_t>(q_idx) * static_cast<size_t>(max_logical_blks);
+    const int32_t *lidx_layer = d_verify_dedup_lidxs + static_cast<size_t>(q_idx) * MFLASH_U_MAX_VERIFY_DEDUP;
+    UnifiedDramWorkItem *wl_layer = d_verify_dram_worklist + static_cast<size_t>(q_idx) * MFLASH_U_MAX_VERIFY_DEDUP;
+
+    const uint32_t gtid = static_cast<uint32_t>(blockIdx.x) * blockDim.x + static_cast<uint32_t>(threadIdx.x);
+    const uint32_t gstride = static_cast<uint32_t>(gridDim.x) * blockDim.x;
+    uint32_t local_dram = 0U;
+    for (uint32_t i = gtid; i < n_uniq; i += gstride) {
+        const int32_t lidx = lidx_layer[i];
+        const int32_t pte = pt_layer[lidx];
+        if (!force_cpu && dram_slots_per_layer > 0U && pte >= 0 && (pte & MFLASH_U_PTE_TIER_DRAM_BIT) != 0) {
+            ++local_dram;
+            const uint32_t gslot = static_cast<uint32_t>(pte & MFLASH_U_PTE_SLOT_MASK);
+            if (verify_dram_hbm_slots > 0U) {
+                const uint32_t dslot = atomicAdd(&d_verify_dram_cnt[q_idx], 1U);
+                if (dslot < verify_dram_hbm_slots) {
+                    wl_layer[dslot] = UnifiedDramWorkItem{0U, 0U, gslot, lidx, dslot};
+                    dedup_layer[lidx] = MFLASH_U_VERIFY_SCRATCH_BIT | dslot;
+                } else {
+                    dedup_layer[lidx] = MFLASH_U_SRC_TAG_DRAM_BIT | gslot;
+                }
+            } else {
+                dedup_layer[lidx] = MFLASH_U_SRC_TAG_DRAM_BIT | gslot;
+            }
+        } else {
+            const uint32_t m = atomicAdd(&d_verify_miss_cnt[q_idx], 1U);
+            if (m < static_cast<uint32_t>(MFLASH_U_MAX_MISS_PER_LAYER)) {
+                vdb->miss_lidx[m] = lidx;
+                dedup_layer[lidx] = MFLASH_U_VERIFY_MISS_SLOT_BIT | m;
+            } else {
+                vdb->overflow_flag = 1U;
+                dedup_layer[lidx] = MFLASH_U_VERIFY_DEDUP_EMPTY;
+            }
+        }
+    }
+    if (d_tmp_dram_cnt != nullptr) {
+        const int tid = static_cast<int>(threadIdx.x);
+        const int warp = tid >> 5;
+        const int lane = tid & 31;
+        for (int off = 16; off > 0; off >>= 1) {
+            local_dram += __shfl_down_sync(0xFFFFFFFFU, local_dram, off);
+        }
+        __shared__ uint32_t s_dram_w[8];
+        if (lane == 0) s_dram_w[warp] = local_dram;
+        __syncthreads();
+        if (tid == 0) {
+            uint32_t tot_dram = 0U;
+            for (int w = 0; w < 8; ++w) tot_dram += s_dram_w[w];
+            if (tot_dram > 0U) atomicAdd(&d_tmp_dram_cnt[q_idx], tot_dram);
+        }
+    }
+}
+
+__global__ void unified_verify_ring_doorbell_and_clamp_kernel(
+    int q_idx,
+    uint32_t verify_dram_hbm_slots,
+    const int32_t *__restrict__ d_mode,
+    const uint32_t *__restrict__ d_flush_pending,
+    uint32_t *__restrict__ d_verify_dram_cnt,
+    const uint32_t *__restrict__ d_verify_miss_cnt,
+    uint32_t *__restrict__ d_verify_need_cpu,
+    uint64_t *__restrict__ d_verify_layer_seq,
+    VerifyMissDoorbell *__restrict__ d_verify_miss_db
+) {
+    if (*d_mode == CACHE_IDLE) return;
+    if (d_verify_dram_cnt[q_idx] > verify_dram_hbm_slots) {
+        d_verify_dram_cnt[q_idx] = verify_dram_hbm_slots;
+    }
+    VerifyMissDoorbell *vdb = &d_verify_miss_db[q_idx];
+    uint32_t mc = d_verify_miss_cnt[q_idx];
+    if (mc > static_cast<uint32_t>(MFLASH_U_MAX_MISS_PER_LAYER)) {
+        mc = static_cast<uint32_t>(MFLASH_U_MAX_MISS_PER_LAYER);
+        vdb->overflow_flag = 1U;
+    }
+    vdb->miss_cnt = mc;
+    const bool fpend = (d_flush_pending != nullptr && d_flush_pending[q_idx] != 0U);
+    const bool need = (mc > 0U) || fpend || (vdb->overflow_flag != 0U);
+    d_verify_need_cpu[q_idx] = need ? 1U : 0U;
+    if (need) {
+        const uint64_t next_seq = d_verify_layer_seq[q_idx] + 1ULL;
+        d_verify_layer_seq[q_idx] = next_seq;
+        __threadfence_system();
+        u_st_volatile_sys_u64(&vdb->posted_seq, next_seq);
+    }
+}
+
+__global__ void unified_verify_wait_kernel(
+    int q_idx,
+    const int32_t *__restrict__ d_mode,
+    const uint32_t *__restrict__ d_verify_need_cpu,
+    const uint64_t *__restrict__ d_verify_layer_seq,
+    VerifyMissDoorbell *__restrict__ d_verify_miss_db,
+    uint32_t *__restrict__ d_flush_pending,
+    uint32_t *__restrict__ d_verify_aborted,
+    uint32_t *__restrict__ d_timeout_flag,
+    const uint32_t *__restrict__ d_tmp_hbm_cnt,
+    const uint32_t *__restrict__ d_tmp_dram_cnt,
+    uint64_t *__restrict__ d_stat_hbm_hits,
+    uint64_t *__restrict__ d_stat_dram_hits,
+    uint64_t *__restrict__ d_steps
+) {
+    if (*d_mode == CACHE_IDLE) return;
+    if (d_verify_need_cpu[q_idx] == 0U) {
+        if (d_verify_aborted != nullptr) d_verify_aborted[q_idx] = 0U;
+        if (d_tmp_hbm_cnt != nullptr && d_stat_hbm_hits != nullptr) {
+            d_stat_hbm_hits[q_idx] += static_cast<uint64_t>(d_tmp_hbm_cnt[q_idx]);
+        }
+        if (d_tmp_dram_cnt != nullptr && d_stat_dram_hits != nullptr) {
+            d_stat_dram_hits[q_idx] += static_cast<uint64_t>(d_tmp_dram_cnt[q_idx]);
+        }
+        if (d_steps != nullptr) d_steps[q_idx] += 1ULL;
+        return;
+    }
+    VerifyMissDoorbell *vdb = &d_verify_miss_db[q_idx];
+    const uint64_t target = d_verify_layer_seq[q_idx];
+    const volatile uint64_t *ready_ptr = &vdb->ready_seq;
+    const uint64_t t0 = u_read_globaltimer_ns();
+    constexpr uint64_t kMaxNs = 20000000000ULL;
+    bool timed_out = false;
+    while (u_ld_volatile_sys_u64(ready_ptr) < target) {
+        if (u_read_globaltimer_ns() - t0 > kMaxNs) {
+            u_st_volatile_sys_u32(d_timeout_flag, 1U);
+            vdb->timeout_flag = 1U;
+            timed_out = true;
+            break;
+        }
+    }
+    if (!timed_out) {
+        __threadfence_system();
+    }
+    const bool aborted = timed_out || (u_ld_volatile_sys_u32(&vdb->timeout_flag) != 0U);
+    if (aborted) {
+        u_st_volatile_sys_u32(d_timeout_flag, 1U);
+        d_verify_aborted[q_idx] = 1U;
+        return;
+    }
+    d_verify_aborted[q_idx] = 0U;
+    if (d_flush_pending != nullptr) d_flush_pending[q_idx] = 0U;
+    if (d_tmp_hbm_cnt != nullptr && d_stat_hbm_hits != nullptr) {
+        d_stat_hbm_hits[q_idx] += static_cast<uint64_t>(d_tmp_hbm_cnt[q_idx]);
+    }
+    if (d_tmp_dram_cnt != nullptr && d_stat_dram_hits != nullptr) {
+        d_stat_dram_hits[q_idx] += static_cast<uint64_t>(d_tmp_dram_cnt[q_idx]);
+    }
+    if (d_steps != nullptr) d_steps[q_idx] += 1ULL;
+}
+
+__global__ void unified_verify_pack_kernel(
+    int q_idx,
+    int K,
+    int stride,
+    uint32_t max_logical_blks,
+    const int32_t *__restrict__ d_mode,
+    const uint16_t *__restrict__ d_fp8_lut,
+    const uint32_t *__restrict__ d_verify_aborted,
+    const VerifyMissDoorbell *__restrict__ d_verify_miss_db,
+    const uint32_t *__restrict__ d_verify_dedup_slot,
+    const int32_t *__restrict__ d_verify_row_bids,
+    const uint32_t *__restrict__ d_verify_row_valid_counts,
+    const int32_t *__restrict__ d_page_table,
+    const int32_t *__restrict__ d_req_base_blk,
+    const uint8_t *__restrict__ d_hbm_pool,
+    const uint8_t *__restrict__ d_dram_pool,
+    const uint8_t *__restrict__ d_verify_dram_hbm,
+    const uint8_t *__restrict__ d_staging_bank,
+    const uint8_t *__restrict__ d_tail_kv,
+    const uint8_t *__restrict__ k_new_fp8,
+    const uint8_t *__restrict__ v_new_fp8,
+    const int32_t *__restrict__ d_req_slots,
+    const int32_t *__restrict__ d_row_seq_lens,
+    uint16_t *__restrict__ packed_k_bf16,
+    uint16_t *__restrict__ packed_v_bf16,
+    int32_t *__restrict__ valid_counts
+) {
+    __shared__ uint16_t s_lut[256];
+    __shared__ uint8_t s_blk[4096];
+    __shared__ uint32_t s_aborted;
+
+    const int tid = static_cast<int>(threadIdx.x);
+    s_lut[tid] = d_fp8_lut[tid];
+
+    const int r = static_cast<int>(blockIdx.x);
+    const int blk_idx = static_cast<int>(blockIdx.y);
+    if (*d_mode == CACHE_IDLE) {
+        if (blk_idx == 0) {
+            if (tid == 0) valid_counts[r] = 1;
+            const size_t base = static_cast<size_t>(r) * static_cast<size_t>(stride) * 512ULL;
+            for (int e = tid; e < 512; e += 256) {
+                packed_k_bf16[base + e] = 0;
+                packed_v_bf16[base + e] = 0;
+            }
+        }
+        return;
+    }
+
+    if (tid == 0) {
+        s_aborted = (d_verify_aborted != nullptr && d_verify_aborted[q_idx] != 0U) ? 1U : 0U;
+    }
+    __syncthreads();
+    if (s_aborted != 0U) {
+        if (blk_idx == MFLASH_U_TOPK_BLKS && tid == 0) valid_counts[r] = 0;
+        return;
+    }
+
+    const int b = r / K;
+    const int r_slot = d_req_slots[b];
+    const int slen = d_row_seq_lens[r];
+    if (r_slot <= 0 || r_slot >= MFLASH_U_MAX_BS || slen <= 0) {
+        if (blk_idx == MFLASH_U_TOPK_BLKS && tid == 0) valid_counts[r] = 1;
+        if (blk_idx == 0) {
+            const size_t base = static_cast<size_t>(r) * static_cast<size_t>(stride) * 512ULL;
+            for (int e = tid; e < 512; e += 256) {
+                packed_k_bf16[base + e] = 0;
+                packed_v_bf16[base + e] = 0;
+            }
+        }
+        return;
+    }
+
+    const uint32_t cnt_r = d_verify_row_valid_counts[r];
+    const int slen0 = d_row_seq_lens[b * K];
+    const int P_b = (slen0 > 0) ? (slen0 - 1) : 0;
+    const int32_t F = P_b >> 2;
+    const int32_t C = slen >> 2;
+    const uint8_t *tail_blk = d_tail_kv + (static_cast<size_t>(r_slot) * MFLASH_U_NUM_QSA_LAYERS + static_cast<size_t>(q_idx)) * 4096ULL;
+
+    if (blk_idx < MFLASH_U_TOPK_BLKS) {
+        if (static_cast<uint32_t>(blk_idx) >= cnt_r) return;
+        const int32_t bid = d_verify_row_bids[static_cast<size_t>(r) * MFLASH_U_TOPK_BLKS + static_cast<size_t>(blk_idx)];
+        if (bid < 0 || bid >= C) return;
+
+        if (bid >= F) {
+            for (int x = tid; x < 2048; x += 256) {
+                const int t = x >> 9;
+                const int hd = x & 511;
+                const int gpos = (bid << 2) + t;
+                uint8_t kf = 0U, vf = 0U;
+                if (gpos < P_b) {
+                    kf = tail_blk[t * 1024 + hd];
+                    vf = tail_blk[t * 1024 + 512 + hd];
+                } else {
+                    const size_t row_off = static_cast<size_t>(b * K + (gpos - P_b)) * 512ULL + static_cast<size_t>(hd);
+                    kf = k_new_fp8[row_off];
+                    vf = v_new_fp8[row_off];
+                }
+                s_blk[t * 1024 + hd] = kf;
+                s_blk[t * 1024 + 512 + hd] = vf;
+            }
+        } else {
+            __shared__ uint32_t s_tag;
+            if (tid == 0) {
+                const int32_t lidx = d_req_base_blk[r_slot] + bid;
+                const uint32_t *dedup_layer = d_verify_dedup_slot + static_cast<size_t>(q_idx) * static_cast<size_t>(max_logical_blks);
+                uint32_t tag = dedup_layer[lidx];
+                if (tag == MFLASH_U_VERIFY_DEDUP_EMPTY || tag == MFLASH_U_VERIFY_DEDUP_PENDING) {
+                    const int32_t pte = d_page_table[static_cast<size_t>(q_idx) * static_cast<size_t>(max_logical_blks) + static_cast<size_t>(lidx)];
+                    tag = (pte >= 0) ? static_cast<uint32_t>(pte) : 0U;
+                } else if ((tag & 0xE0000000U) == 0U && (tag & MFLASH_U_VERIFY_MISS_SLOT_BIT) != 0U) {
+                    const uint32_t m = tag & 0x0FFFFFFFU;
+                    tag = (m < static_cast<uint32_t>(MFLASH_U_MAX_MISS_PER_LAYER))
+                        ? d_verify_miss_db[q_idx].miss_resolved[m]
+                        : 0U;
+                }
+                s_tag = tag;
+            }
+            __syncthreads();
+            const uint32_t tag = s_tag;
+            const uint4 *src = nullptr;
+            if ((tag & MFLASH_U_VERIFY_SCRATCH_BIT) != 0U && d_verify_dram_hbm != nullptr) {
+                src = reinterpret_cast<const uint4 *>(d_verify_dram_hbm + static_cast<size_t>(tag & MFLASH_U_SRC_TAG_MASK) * 4096ULL);
+            } else if ((tag & MFLASH_U_SRC_TAG_DRAM_BIT) != 0U) {
+                src = reinterpret_cast<const uint4 *>(d_dram_pool + static_cast<size_t>(tag & MFLASH_U_SRC_TAG_MASK) * 4096ULL);
+            } else if ((tag & MFLASH_U_SRC_TAG_STAGING_BIT) != 0U) {
+                src = reinterpret_cast<const uint4 *>(d_staging_bank + static_cast<size_t>(tag & MFLASH_U_SRC_TAG_MASK) * 4096ULL);
+            } else {
+                src = reinterpret_cast<const uint4 *>(d_hbm_pool + static_cast<size_t>(tag & MFLASH_U_SRC_TAG_MASK) * 4096ULL);
+            }
+            reinterpret_cast<uint4 *>(s_blk)[tid] = src[tid];
+        }
+        __syncthreads();
+
+        const size_t row_base = (static_cast<size_t>(r) * static_cast<size_t>(stride) + static_cast<size_t>(blk_idx) * 4ULL) * 512ULL;
+        for (int x = tid; x < 2048; x += 256) {
+            const int t = x >> 9;
+            const int hd = x & 511;
+            const uint8_t kf = s_blk[t * 1024 + hd];
+            const uint8_t vf = s_blk[t * 1024 + 512 + hd];
+            const size_t out_idx = row_base + static_cast<size_t>(t) * 512ULL + static_cast<size_t>(hd);
+            packed_k_bf16[out_idx] = s_lut[kf];
+            packed_v_bf16[out_idx] = s_lut[vf];
+        }
+        return;
+    }
+
+    // blk_idx == MFLASH_U_TOPK_BLKS: read-only causal uncompleted tail [C*4 .. slen-1]
+    __syncthreads();
+    const int tail_cnt = slen & 3;
+    if (tail_cnt > 0) {
+        const size_t tail_out_base = (static_cast<size_t>(r) * static_cast<size_t>(stride) + static_cast<size_t>(cnt_r) * 4ULL) * 512ULL;
+        const int total_tail_elems = tail_cnt * 512;
+        for (int x = tid; x < total_tail_elems; x += 256) {
+            const int t = x >> 9;
+            const int hd = x & 511;
+            const int gpos = (C << 2) + t;
+            uint8_t kf = 0U, vf = 0U;
+            if (gpos < P_b) {
+                kf = tail_blk[t * 1024 + hd];
+                vf = tail_blk[t * 1024 + 512 + hd];
+            } else {
+                const size_t row_off = static_cast<size_t>(b * K + (gpos - P_b)) * 512ULL + static_cast<size_t>(hd);
+                kf = k_new_fp8[row_off];
+                vf = v_new_fp8[row_off];
+            }
+            const size_t out_idx = tail_out_base + static_cast<size_t>(t) * 512ULL + static_cast<size_t>(hd);
+            packed_k_bf16[out_idx] = s_lut[kf];
+            packed_v_bf16[out_idx] = s_lut[vf];
+        }
+    }
+    if (tid == 0) {
+        valid_counts[r] = static_cast<int32_t>(cnt_r * 4U + static_cast<uint32_t>(tail_cnt));
+    }
+}
+
+__global__ void unified_commit_verify_kernel(
+    uint32_t num_qsa_layers,
+    uint32_t max_logical_blks,
+    uint32_t decode_free_per_layer,
+    uint32_t max_verify_k,
+    const int32_t *__restrict__ d_mode,
+    const int32_t *__restrict__ d_req_slots,
+    const int32_t *__restrict__ d_prefix_lens,
+    const int32_t *__restrict__ d_commit_lens,
+    const int32_t *__restrict__ d_req_base_blk,
+    const uint8_t *__restrict__ d_verify_kv,
+    uint8_t *__restrict__ d_tail_kv,
+    uint8_t *__restrict__ d_hbm_pool,
+    int32_t *__restrict__ d_page_table,
+    uint32_t *__restrict__ d_decode_free_head,
+    const uint32_t *__restrict__ d_decode_free_pool,
+    PtDelta *__restrict__ d_decode_allocs,
+    uint64_t *__restrict__ d_verify_flush_head,
+    VerifyFlushLayerRing *__restrict__ d_verify_flush_rings,
+    uint32_t *__restrict__ d_verify_flush_touched
+) {
+    const int mode = *d_mode;
+    if (mode == CACHE_IDLE) return;
+    const int b = static_cast<int>(blockIdx.x);
+    const int q_idx = static_cast<int>(blockIdx.y);
+    const int tid = static_cast<int>(threadIdx.x);
+
+    const int r_slot = d_req_slots[b];
+    const int P_b = d_prefix_lens[b];
+    const int c_len = d_commit_lens[b];
+    if (r_slot <= 0 || r_slot >= MFLASH_U_MAX_BS || c_len <= 0 || static_cast<uint32_t>(c_len) > max_verify_k) return;
+    const int32_t base = d_req_base_blk[r_slot];
+    if (base < 0) return;
+
+    uint8_t *tail_blk = d_tail_kv + (static_cast<size_t>(r_slot) * static_cast<size_t>(num_qsa_layers) + static_cast<size_t>(q_idx)) * 4096ULL;
+    const uint8_t *vkv_layer = d_verify_kv +
+        (static_cast<size_t>(r_slot) * static_cast<size_t>(num_qsa_layers) + static_cast<size_t>(q_idx)) *
+        static_cast<size_t>(max_verify_k) * 1024ULL;
+
+    const int F_before = P_b >> 2;
+    const int new_len = P_b + c_len;
+    const int F_after = new_len >> 2;
+    const int tail_after = new_len & 3;
+
+    __shared__ uint8_t s_blk[4096];
+
+    for (int bid = F_before; bid < F_after; ++bid) {
+        for (int x = tid; x < 4096; x += 256) {
+            const int t = x >> 10;
+            const int off = x & 1023;
+            const int gpos = (bid << 2) + t;
+            s_blk[x] = (gpos < P_b)
+                ? tail_blk[t * 1024 + off]
+                : vkv_layer[static_cast<size_t>(gpos - P_b) * 1024ULL + static_cast<size_t>(off)];
+        }
+        __syncthreads();
+
+        const int32_t lidx = base + bid;
+        bool wrote_hbm = false;
+        if (mode == CACHE_RESIDENT_L1 || mode == CACHE_RESIDENT_L1_L2) {
+            __shared__ uint32_t s_new_slot;
+            __shared__ uint32_t s_fidx;
+            if (tid == 0) {
+                const uint32_t fidx = atomicAdd(&d_decode_free_head[q_idx], 1U);
+                s_fidx = fidx;
+                s_new_slot = (fidx < decode_free_per_layer)
+                    ? d_decode_free_pool[static_cast<size_t>(q_idx) * MFLASH_U_MAX_DECODE_FREE + fidx]
+                    : 0xFFFFFFFFU;
+            }
+            __syncthreads();
+            if (s_new_slot != 0xFFFFFFFFU) {
+                reinterpret_cast<uint4 *>(d_hbm_pool + static_cast<size_t>(s_new_slot) * 4096ULL)[tid] =
+                    reinterpret_cast<const uint4 *>(s_blk)[tid];
+                if (tid == 0 && lidx >= 0 && static_cast<uint32_t>(lidx) < max_logical_blks) {
+                    d_page_table[static_cast<size_t>(q_idx) * static_cast<size_t>(max_logical_blks) + static_cast<size_t>(lidx)] =
+                        static_cast<int32_t>(s_new_slot);
+                    if (d_decode_allocs != nullptr && s_fidx < decode_free_per_layer) {
+                        d_decode_allocs[static_cast<size_t>(q_idx) * MFLASH_U_MAX_DECODE_FREE + s_fidx] =
+                            PtDelta{lidx, static_cast<int32_t>(s_new_slot)};
+                    }
+                }
+                wrote_hbm = true;
+            }
+        }
+        if (!wrote_hbm) {
+            VerifyFlushLayerRing *ring = &d_verify_flush_rings[q_idx];
+            __shared__ uint64_t s_seq;
+            if (tid == 0) {
+                s_seq = atomicAdd(reinterpret_cast<unsigned long long *>(&d_verify_flush_head[q_idx]), 1ULL);
+            }
+            __syncthreads();
+            const uint32_t rslot = static_cast<uint32_t>(s_seq & (MFLASH_U_VERIFY_FLUSH_CAP - 1U));
+            VerifyFlushEntry *ent = &ring->entries[rslot];
+            reinterpret_cast<uint4 *>(ent->fp8_blk)[tid] = reinterpret_cast<const uint4 *>(s_blk)[tid];
+            __syncthreads();
+            if (tid == 0) {
+                ent->req_slot = r_slot;
+                ent->bid = bid;
+                d_verify_flush_touched[q_idx] = 1U;
+                __threadfence_system();
+                u_st_volatile_sys_u64(&ent->seq, s_seq + 1ULL);
+            }
+        }
+        __syncthreads();
+    }
+
+    for (int t = 0; t < tail_after; ++t) {
+        const int gpos = (F_after << 2) + t;
+        if (gpos >= P_b) {
+            const uint8_t *src = vkv_layer + static_cast<size_t>(gpos - P_b) * 1024ULL;
+            for (int e = tid; e < 1024; e += 256) {
+                tail_blk[t * 1024 + e] = src[e];
+            }
+        }
+    }
+}
+
+__global__ void unified_commit_mark_flush_pending_kernel(
+    uint32_t num_qsa_layers,
+    const int32_t *__restrict__ d_mode,
+    uint32_t *__restrict__ d_verify_flush_touched,
+    uint32_t *__restrict__ d_flush_pending
+) {
+    if (*d_mode == CACHE_IDLE) return;
+    const uint32_t q = static_cast<uint32_t>(threadIdx.x);
+    if (q < num_qsa_layers && d_verify_flush_touched[q] != 0U) {
+        d_flush_pending[q] = 1U;
+        d_verify_flush_touched[q] = 0U;
     }
 }
 
@@ -1256,172 +1627,13 @@ __global__ void unified_fp8_blks_to_bf16_kernel(
         reinterpret_cast<const uint4 *>(src_fp8 + static_cast<size_t>(b) * 4096ULL)[tid];
     __syncthreads();
 
-    // src layout: [4, 2, 2, 256] -> dst layout: [4, 2, 256] K then [4, 2, 256] V?
-    // Wait: let's match unified_int4_blks_to_bf16_kernel and triflash_3t_prefill_read_selected_kernel:
-    // Output [n_blks, 4, 2, 512] BF16 or [n_blks, 2, 4, 512]?
-    // In triflash_3t_prefill_read_selected_kernel (L821):
-    // v = 0..15 (t = v>>2, is_v = (v>>1)&1, h = v&1), dst = out_bf16 + i*4096 + v*256 + g*16 -> [n_blks, 4, 2, 2, 256] BF16!
     const size_t dst_base = static_cast<size_t>(b) * 4096ULL;
     for (int i = tid; i < 4096; i += 256) {
         dst_bf16[dst_base + static_cast<size_t>(i)] = s_lut[s_blk[i]];
     }
 }
 
-__global__ void unified_int4_blks_to_bf16_kernel(
-    int q_idx,
-    uint32_t n_blks,
-    uint32_t max_logical_blks,
-    const int32_t *__restrict__ d_lidxs,
-    const uint8_t *__restrict__ src_int4_2k,
-    const __half *__restrict__ d_logical_scales,
-    uint16_t *__restrict__ dst_bf16
-) {
-    const uint32_t i = blockIdx.x;
-    if (i >= n_blks) return;
-    const int32_t lidx = d_lidxs[i];
-    if (lidx < 0 || static_cast<uint32_t>(lidx) >= max_logical_blks) return;
-    const int tid = static_cast<int>(threadIdx.x);
-    __shared__ uint8_t s_q[2048];
-    __shared__ float s_sc[16];
-    if (tid < 128) {
-        reinterpret_cast<uint4 *>(s_q)[tid] =
-            reinterpret_cast<const uint4 *>(src_int4_2k + static_cast<size_t>(i) * MFLASH_U_INT4_BLOCK_BYTES)[tid];
-    }
-    if (tid < 16) {
-        const size_t sc_idx =
-            (static_cast<size_t>(q_idx) * static_cast<size_t>(max_logical_blks) + static_cast<size_t>(lidx)) *
-                MFLASH_U_INT4_SCALES_PER_BLK +
-            static_cast<size_t>(tid);
-        s_sc[tid] = __half2float(d_logical_scales[sc_idx]);
-    }
-    __syncthreads();
-
-    const int v = tid >> 4;
-    const int g = tid & 15;
-    const float sc = s_sc[v];
-    const int q_byte_off = tid * 8;
-    uint16_t bf_out[16];
-    #pragma unroll
-    for (int j = 0; j < 8; ++j) {
-        const uint8_t p = s_q[q_byte_off + j];
-        const int lo = static_cast<int>(p & 0xFU) - 8;
-        const int hi = static_cast<int>((p >> 4) & 0xFU) - 8;
-        __nv_bfloat16 b0 = __float2bfloat16_rn(static_cast<float>(lo) * sc);
-        __nv_bfloat16 b1 = __float2bfloat16_rn(static_cast<float>(hi) * sc);
-        bf_out[j * 2 + 0] = *reinterpret_cast<uint16_t *>(&b0);
-        bf_out[j * 2 + 1] = *reinterpret_cast<uint16_t *>(&b1);
-    }
-    uint16_t *dst = dst_bf16 + static_cast<size_t>(i) * 4096ULL + static_cast<size_t>(v) * 256ULL + static_cast<size_t>(g) * 16ULL;
-    uint4 u0, u1;
-    memcpy(&u0, &bf_out[0], 16);
-    memcpy(&u1, &bf_out[8], 16);
-    reinterpret_cast<uint4 *>(dst)[0] = u0;
-    reinterpret_cast<uint4 *>(dst)[1] = u1;
-}
-
-__global__ void unified_int4_to_hbm_fp8_kernel(
-    int q_idx,
-    uint32_t n_blks,
-    uint32_t max_logical_blks,
-    const int32_t *__restrict__ d_lidxs,
-    const uint32_t *__restrict__ d_hbm_slots,
-    const uint8_t *__restrict__ src_int4_2k,
-    const __half *__restrict__ d_logical_scales,
-    uint8_t *__restrict__ d_hbm_pool
-) {
-    const uint32_t i = blockIdx.x;
-    if (i >= n_blks) return;
-    const int32_t lidx = d_lidxs[i];
-    if (lidx < 0 || static_cast<uint32_t>(lidx) >= max_logical_blks) return;
-    const uint32_t hslot = d_hbm_slots[i];
-    const int tid = static_cast<int>(threadIdx.x);
-
-    __shared__ uint8_t s_q[2048];
-    __shared__ float s_sc[16];
-    if (tid < 128) {
-        reinterpret_cast<uint4 *>(s_q)[tid] =
-            reinterpret_cast<const uint4 *>(src_int4_2k + static_cast<size_t>(i) * MFLASH_U_INT4_BLOCK_BYTES)[tid];
-    }
-    if (tid < 16) {
-        const size_t sc_idx =
-            (static_cast<size_t>(q_idx) * static_cast<size_t>(max_logical_blks) + static_cast<size_t>(lidx)) *
-                MFLASH_U_INT4_SCALES_PER_BLK +
-            static_cast<size_t>(tid);
-        s_sc[tid] = __half2float(d_logical_scales[sc_idx]);
-    }
-    __syncthreads();
-
-    const int v = tid >> 4;
-    const int g = tid & 15;
-    const int t = v >> 2;
-    const int is_v = (v >> 1) & 1;
-    const int h = v & 1;
-    const float sc = s_sc[v];
-    const int q_byte_off = tid * 8;
-    uint8_t fp8_out[16];
-    #pragma unroll
-    for (int j = 0; j < 8; ++j) {
-        const uint8_t p = s_q[q_byte_off + j];
-        const int lo = static_cast<int>(p & 0xFU) - 8;
-        const int hi = static_cast<int>((p >> 4) & 0xFU) - 8;
-        __nv_fp8_e4m3 f0(static_cast<float>(lo) * sc);
-        __nv_fp8_e4m3 f1(static_cast<float>(hi) * sc);
-        fp8_out[j * 2 + 0] = f0.__x;
-        fp8_out[j * 2 + 1] = f1.__x;
-    }
-    uint8_t *dst = d_hbm_pool + static_cast<size_t>(hslot) * 4096ULL +
-                   static_cast<size_t>(t) * 1024ULL + static_cast<size_t>(is_v) * 512ULL +
-                   static_cast<size_t>(h) * 256ULL + static_cast<size_t>(g) * 16ULL;
-    uint4 u0;
-    memcpy(&u0, fp8_out, 16);
-    *reinterpret_cast<uint4 *>(dst) = u0;
-}
-
-// ======================== Host-Side Helpers: CPU Quantize, NUMA, io_uring ========================
-
-static inline float fp8_u8_to_float_host(uint8_t u) {
-    uint16_t bf_bits = g_fp8_lut_host[u];
-    uint32_t f32_bits = static_cast<uint32_t>(bf_bits) << 16;
-    float f;
-    memcpy(&f, &f32_bits, sizeof(float));
-    return f;
-}
-
-static void quantize_fp8_4k_to_int4_2k_cpu(
-    const uint8_t *src_fp8_4k,
-    uint8_t *dst_int4_2k,
-    __half *dst_scales_16
-) {
-    for (int v = 0; v < 16; ++v) {
-        const int t = v >> 2;
-        const int is_v = (v >> 1) & 1;
-        const int h = v & 1;
-        const size_t v_base = static_cast<size_t>(t) * 1024ULL + static_cast<size_t>(is_v) * 512ULL + static_cast<size_t>(h) * 256ULL;
-        float vals[256];
-        float amax = 0.0f;
-        for (int i = 0; i < 256; ++i) {
-            const float fv = fp8_u8_to_float_host(src_fp8_4k[v_base + static_cast<size_t>(i)]);
-            vals[i] = fv;
-            const float af = std::fabs(fv);
-            if (af > amax) amax = af;
-        }
-        const float sc = std::fmax(amax / 7.0f, 1e-8f);
-        const __half h_sc = __float2half_rn(sc);
-        const float sc_q = std::fmax(__half2float(h_sc), 1e-8f);
-        const float inv_sc = 1.0f / sc_q;
-        if (dst_scales_16) {
-            dst_scales_16[v] = h_sc;
-        }
-        uint8_t *dst_v = dst_int4_2k + static_cast<size_t>(v) * 128ULL;
-        for (int j = 0; j < 128; ++j) {
-            int q0 = static_cast<int>(std::lrintf(vals[j * 2 + 0] * inv_sc));
-            int q1 = static_cast<int>(std::lrintf(vals[j * 2 + 1] * inv_sc));
-            q0 = std::max(-7, std::min(7, q0)) + 8;
-            q1 = std::max(-7, std::min(7, q1)) + 8;
-            dst_v[j] = static_cast<uint8_t>((q0 & 0xF) | ((q1 & 0xF) << 4));
-        }
-    }
-}
+// ======================== Host-Side Helpers: NUMA, io_uring ========================
 
 struct IoSpan {
     uint32_t lba0;
@@ -1433,7 +1645,8 @@ struct MissReq {
     uint32_t lba;
     uint32_t hbm_slot;
     int32_t logical_idx;
-    uint32_t lba_sub; // 0 or 1 for FMT_SYM_INT4_2K
+    uint16_t out_b;
+    uint16_t out_pos;
 };
 
 struct UringRing {
@@ -1449,8 +1662,63 @@ struct UringRing {
     bool fixed_buf = false;
     bool fixed_file = false;
     bool sqpoll = false;
+    bool broken = false;
+    int reg_fds[2] = {-1, -1};
+    int nr_reg_fds = 0;
+    unsigned saved_entries = 0U;
+    struct iovec saved_iovs[4]{};
+    unsigned saved_nr_iovs = 0U;
+    int saved_ssd_fd = -1;
+    bool saved_try_sqpoll = false;
+    int saved_sq_cpu = -1;
+
+    int reregister(const struct iovec *iovs, unsigned nr_iovs, const int *fds, int nr_fds) {
+        if (ring_fd < 0) return -EINVAL;
+        if (iovs && nr_iovs > 0U && nr_iovs <= 4U) {
+            for (unsigned i = 0U; i < nr_iovs; ++i) saved_iovs[i] = iovs[i];
+            saved_nr_iovs = nr_iovs;
+        }
+        if (fds && nr_fds > 0) {
+            const int k = std::min(nr_fds, 2);
+            for (int i = 0; i < k; ++i) reg_fds[i] = fds[i];
+            nr_reg_fds = k;
+        }
+        if (fixed_file) {
+            sys_io_uring_register(ring_fd, IORING_UNREGISTER_FILES, nullptr, 0);
+            fixed_file = false;
+            nr_reg_fds = 0;
+            reg_fds[0] = -1;
+            reg_fds[1] = -1;
+        }
+        if (fixed_buf) {
+            sys_io_uring_register(ring_fd, IORING_UNREGISTER_BUFFERS, nullptr, 0);
+            fixed_buf = false;
+        }
+        if (iovs && nr_iovs > 0U) {
+            const int rc = sys_io_uring_register(ring_fd, IORING_REGISTER_BUFFERS, iovs, nr_iovs);
+            fixed_buf = (rc == 0);
+            if (rc != 0) return rc;
+        }
+        if (fds && nr_fds > 0) {
+            const int k = std::min(nr_fds, 2);
+            for (int i = 0; i < k; ++i) reg_fds[i] = fds[i];
+            const int rc2 = sys_io_uring_register(ring_fd, IORING_REGISTER_FILES, const_cast<int *>(fds), static_cast<unsigned>(k));
+            fixed_file = (rc2 == 0);
+            if (fixed_file) nr_reg_fds = k;
+        }
+        return 0;
+    }
 
     int init(unsigned entries, const struct iovec *iovs, unsigned nr_iovs, int ssd_fd, bool try_sqpoll = false, int sq_cpu = -1) {
+        saved_entries = entries;
+        saved_ssd_fd = ssd_fd;
+        saved_try_sqpoll = try_sqpoll;
+        saved_sq_cpu = sq_cpu;
+        if (iovs && nr_iovs > 0U && nr_iovs <= 4U) {
+            for (unsigned i = 0U; i < nr_iovs; ++i) saved_iovs[i] = iovs[i];
+            saved_nr_iovs = nr_iovs;
+        }
+        broken = false;
         struct io_uring_params p{};
         sqpoll = false;
         ring_fd = -1;
@@ -1498,7 +1766,7 @@ struct UringRing {
         cq_mask = reinterpret_cast<uint32_t *>(cq_ptr + p.cq_off.ring_mask);
         cqes = reinterpret_cast<struct io_uring_cqe *>(cq_ptr + p.cq_off.cqes);
 
-        // Anti-Regression Invariant #4: register ONLY h_staging and h_spec_staging (never dram_pool)
+        // Anti-Regression Invariant #4: register ONLY h_staging and ngram.h_staging (never dram_pool)
         if (iovs && nr_iovs > 0) {
             int rc = sys_io_uring_register(ring_fd, IORING_REGISTER_BUFFERS, iovs, nr_iovs);
             fixed_buf = (rc == 0);
@@ -1507,52 +1775,101 @@ struct UringRing {
             int fds[1] = {ssd_fd};
             int rc2 = sys_io_uring_register(ring_fd, IORING_REGISTER_FILES, fds, 1);
             fixed_file = (rc2 == 0);
+            if (fixed_file) {
+                reg_fds[0] = ssd_fd;
+                nr_reg_fds = 1;
+            }
         }
         return 0;
     }
 
-    int submit_and_reap_spans(int ssd_fd, const IoSpan *spans, uint32_t n_spans, uint8_t *buf_base, uint16_t buf_idx, bool use_fixed_buf) {
-        if (n_spans == 0 || ssd_fd < 0) return 0;
+    int reinit() {
+        const unsigned entries = saved_entries ? saved_entries : 512U;
+        struct iovec iovs_copy[4]{};
+        const unsigned nr_iov = saved_nr_iovs;
+        for (unsigned i = 0U; i < nr_iov && i < 4U; ++i) iovs_copy[i] = saved_iovs[i];
+        int fds_copy[2] = {reg_fds[0], reg_fds[1]};
+        int nr_f = nr_reg_fds;
+        destroy();
+        const int rc = init(entries, (nr_iov > 0U) ? iovs_copy : nullptr, nr_iov, saved_ssd_fd, saved_try_sqpoll, saved_sq_cpu);
+        if (rc != 0) {
+            broken = true;
+            return rc;
+        }
+        if (nr_f > 0) {
+            reregister((nr_iov > 0U) ? iovs_copy : nullptr, nr_iov, fds_copy, nr_f);
+        }
+        broken = false;
+        return 0;
+    }
+
+    int submit_and_reap_spans(int target_fd, const IoSpan *spans, uint32_t n_spans, uint8_t *buf_base, uint16_t buf_idx, bool use_fixed_buf) {
+        if (n_spans == 0 || target_fd < 0) return 0;
+        if (broken && reinit() != 0) return -EIO;
         const uint32_t qd = (sq_entries < 256U) ? sq_entries : 256U;
         uint32_t sub = 0, done = 0, inflight = 0;
         const uint32_t mask = *sq_mask;
         const uint32_t c_mask = *cq_mask;
+        int fidx = -1;
+        if (fixed_file) {
+            for (int k = 0; k < nr_reg_fds; ++k) {
+                if (reg_fds[k] == target_fd) { fidx = k; break; }
+            }
+        }
 
-        while (done < n_spans) {
+        int first_err = 0;
+        while ((sub < n_spans && first_err == 0) || inflight > 0U) {
             uint32_t tail = *sq_tail;
             uint32_t added = 0;
-            while (inflight < qd && sub < n_spans) {
-                const IoSpan &sp = spans[sub++];
-                const uint32_t idx = tail & mask;
-                struct io_uring_sqe *sqe = &sqes[idx];
-                memset(sqe, 0, sizeof(*sqe));
-                sqe->opcode = (fixed_buf && use_fixed_buf) ? IORING_OP_READ_FIXED : IORING_OP_READ;
-                if (fixed_file) {
-                    sqe->flags = IOSQE_FIXED_FILE;
-                    sqe->fd = 0;
-                } else {
-                    sqe->fd = ssd_fd;
+            if (first_err == 0) {
+                while (inflight < qd && sub < n_spans) {
+                    const IoSpan &sp = spans[sub++];
+                    const uint32_t idx = tail & mask;
+                    struct io_uring_sqe *sqe = &sqes[idx];
+                    memset(sqe, 0, sizeof(*sqe));
+                    sqe->opcode = (fixed_buf && use_fixed_buf) ? IORING_OP_READ_FIXED : IORING_OP_READ;
+                    if (fidx >= 0) {
+                        sqe->flags = IOSQE_FIXED_FILE;
+                        sqe->fd = fidx;
+                    } else {
+                        sqe->fd = target_fd;
+                    }
+                    sqe->off = static_cast<uint64_t>(sp.lba0) * static_cast<uint64_t>(MFLASH_U_SECTOR_BYTES);
+                    sqe->addr = reinterpret_cast<uint64_t>(buf_base + static_cast<size_t>(sp.staging_off_blks) * MFLASH_U_SECTOR_BYTES);
+                    sqe->len = sp.n_blks * MFLASH_U_SECTOR_BYTES;
+                    sqe->buf_index = buf_idx;
+                    sqe->user_data = static_cast<uint64_t>(sp.n_blks) * MFLASH_U_SECTOR_BYTES;
+                    sq_array[idx] = idx;
+                    ++tail;
+                    ++inflight;
+                    ++added;
                 }
-                sqe->off = static_cast<uint64_t>(sp.lba0) * static_cast<uint64_t>(MFLASH_U_SECTOR_BYTES);
-                sqe->addr = reinterpret_cast<uint64_t>(buf_base + static_cast<size_t>(sp.staging_off_blks) * MFLASH_U_SECTOR_BYTES);
-                sqe->len = sp.n_blks * MFLASH_U_SECTOR_BYTES;
-                sqe->buf_index = buf_idx;
-                sqe->user_data = static_cast<uint64_t>(sp.n_blks) * MFLASH_U_SECTOR_BYTES;
-                sq_array[idx] = idx;
-                ++tail;
-                ++inflight;
-                ++added;
             }
             if (sqpoll) {
                 if (added > 0) __atomic_store_n(sq_tail, tail, __ATOMIC_RELEASE);
                 if (__atomic_load_n(sq_flags, __ATOMIC_ACQUIRE) & IORING_SQ_NEED_WAKEUP) {
-                    sys_io_uring_enter(ring_fd, 0, 0, IORING_ENTER_SQ_WAKEUP);
+                    int wrc = 0;
+                    do {
+                        wrc = sys_io_uring_enter(ring_fd, 0, 0, IORING_ENTER_SQ_WAKEUP);
+                    } while (wrc < 0 && errno == EINTR);
+                    if (wrc < 0) {
+                        first_err = -errno;
+                        broken = true;
+                    }
                 }
                 uint32_t head = *cq_head;
                 uint32_t ctail = __atomic_load_n(cq_tail, __ATOMIC_ACQUIRE);
-                while (head == ctail) {
+                while (!broken && head == ctail) {
                     if (__atomic_load_n(sq_flags, __ATOMIC_ACQUIRE) & IORING_SQ_NEED_WAKEUP) {
-                        sys_io_uring_enter(ring_fd, 0, 0, IORING_ENTER_SQ_WAKEUP);
+                        int wrc = 0;
+                        do {
+                            wrc = sys_io_uring_enter(ring_fd, 0, 0, IORING_ENTER_SQ_WAKEUP);
+                        } while (wrc < 0 && errno == EINTR);
+                        if (wrc < 0) {
+                            first_err = -errno;
+                            broken = true;
+                            break;
+                        }
                     }
                     CPU_PAUSE();
                     ctail = __atomic_load_n(cq_tail, __ATOMIC_ACQUIRE);
@@ -1560,23 +1877,62 @@ struct UringRing {
                 while (head != ctail) {
                     struct io_uring_cqe *cqe = &cqes[head & c_mask];
                     if (cqe->res <= 0 || static_cast<uint64_t>(cqe->res) != cqe->user_data) {
-                        fprintf(stderr, "mflash_unified sqpoll cqe err res=%d expect=%llu\n",
-                                cqe->res, static_cast<unsigned long long>(cqe->user_data));
-                        return -EIO;
+                        if (first_err == 0) {
+                            fprintf(stderr, "mflash_unified sqpoll cqe err res=%d expect=%llu\n",
+                                    cqe->res, static_cast<unsigned long long>(cqe->user_data));
+                            first_err = -EIO;
+                        }
                     }
                     ++head;
-                    --inflight;
+                    if (inflight > 0U) --inflight;
                     ++done;
                 }
                 __atomic_store_n(cq_head, head, __ATOMIC_RELEASE);
+                if (broken) {
+                    const uint32_t unsub = tail - __atomic_load_n(sq_head, __ATOMIC_ACQUIRE);
+                    inflight = (inflight > unsub) ? (inflight - unsub) : 0U;
+                    if (inflight > 0U) {
+                        uint32_t w_rem = inflight;
+                        while (w_rem > 0U) {
+                            int r2 = 0;
+                            do {
+                                r2 = sys_io_uring_enter(ring_fd, 0U, 1U, IORING_ENTER_GETEVENTS);
+                            } while (r2 < 0 && errno == EINTR);
+                            if (r2 < 0) break;
+                            uint32_t h2 = *cq_head;
+                            std::atomic_thread_fence(std::memory_order_acquire);
+                            const uint32_t t2 = *cq_tail;
+                            if (h2 == t2) break;
+                            while (h2 != t2) {
+                                ++h2;
+                                if (w_rem > 0U) --w_rem;
+                            }
+                            std::atomic_thread_fence(std::memory_order_release);
+                            *cq_head = h2;
+                        }
+                    }
+                    destroy();
+                    broken = true;
+                    break;
+                }
             } else {
                 if (added > 0) {
                     std::atomic_thread_fence(std::memory_order_release);
                     *sq_tail = tail;
                 }
-                const uint32_t min_wait = (sub >= n_spans) ? inflight : std::min(inflight, 32U);
-                const int ret = sys_io_uring_enter(ring_fd, added, min_wait, IORING_ENTER_GETEVENTS);
-                if (ret < 0) return -errno;
+                const uint32_t min_wait = (sub >= n_spans || first_err != 0) ? inflight : std::min(inflight, 32U);
+                int ret = 0;
+                do {
+                    const uint32_t pending_sq = tail - __atomic_load_n(sq_head, __ATOMIC_ACQUIRE);
+                    ret = sys_io_uring_enter(ring_fd, pending_sq, min_wait, IORING_ENTER_GETEVENTS);
+                } while (ret < 0 && errno == EINTR);
+                if (ret < 0) {
+                    if (first_err == 0) first_err = -errno;
+                    broken = true;
+                    sub = n_spans;
+                    const uint32_t unsub = tail - __atomic_load_n(sq_head, __ATOMIC_ACQUIRE);
+                    inflight = (inflight > unsub) ? (inflight - unsub) : 0U;
+                }
 
                 uint32_t head = *cq_head;
                 std::atomic_thread_fence(std::memory_order_acquire);
@@ -1584,19 +1940,47 @@ struct UringRing {
                 while (head != ctail) {
                     struct io_uring_cqe *cqe = &cqes[head & c_mask];
                     if (cqe->res <= 0 || static_cast<uint64_t>(cqe->res) != cqe->user_data) {
-                        fprintf(stderr, "mflash_unified cqe err res=%d expect=%llu\n",
-                                cqe->res, static_cast<unsigned long long>(cqe->user_data));
-                        return -EIO;
+                        if (first_err == 0) {
+                            fprintf(stderr, "mflash_unified cqe err res=%d expect=%llu\n",
+                                    cqe->res, static_cast<unsigned long long>(cqe->user_data));
+                            first_err = -EIO;
+                        }
                     }
                     ++head;
-                    --inflight;
+                    if (inflight > 0U) --inflight;
                     ++done;
                 }
                 std::atomic_thread_fence(std::memory_order_release);
                 *cq_head = head;
+                if (ret < 0) {
+                    if (inflight > 0U) {
+                        uint32_t w_rem = inflight;
+                        while (w_rem > 0U) {
+                            int r2 = 0;
+                            do {
+                                r2 = sys_io_uring_enter(ring_fd, 0U, 1U, IORING_ENTER_GETEVENTS);
+                            } while (r2 < 0 && errno == EINTR);
+                            if (r2 < 0) {
+                                broken = true;
+                                break;
+                            }
+                            uint32_t h2 = *cq_head;
+                            std::atomic_thread_fence(std::memory_order_acquire);
+                            const uint32_t t2 = *cq_tail;
+                            if (h2 == t2) break;
+                            while (h2 != t2) {
+                                ++h2;
+                                if (w_rem > 0U) --w_rem;
+                            }
+                            std::atomic_thread_fence(std::memory_order_release);
+                            *cq_head = h2;
+                        }
+                    }
+                    break;
+                }
             }
         }
-        return 0;
+        return first_err;
     }
 
     void destroy() {
@@ -1616,13 +2000,15 @@ struct UringRing {
         cq_ptr = nullptr;
         sq_ptr = nullptr;
         ring_fd = -1;
+        nr_reg_fds = 0;
+        reg_fds[0] = -1;
+        reg_fds[1] = -1;
     }
 };
 
 struct alignas(8) HbmSlotMeta {
     int32_t logical_idx = -1;
     uint32_t batch_pin_seq = 0U;
-    uint64_t min_evict_step = 0ULL; // 4-step pin protection for INT4 dangling even half
     uint8_t freq = 0U;
     uint8_t pinned = 0U;
     uint8_t pad[2]{};
@@ -1634,32 +2020,32 @@ struct FlushJob {
     alignas(4096) uint8_t data[MFLASH_U_SECTOR_BYTES];
 };
 
-struct SpecCand {
-    uint16_t b;
-    int32_t lidx;
-    int32_t bid;
+struct HbmFreqUndo {
+    uint32_t gslot;
+    uint8_t prev_freq;
 };
 
-struct P1AdmitReq {
-    int32_t lidx;
-    uint32_t spec_idx;
-    uint8_t ac;
+struct HbmAllocUndo {
+    uint32_t gslot;
+    HbmSlotMeta prev_meta;
+    uint32_t prev_hand;
+    uint32_t prev_free_cursor;
+    int32_t new_lidx;
+    int32_t prev_new_pte;
+    int32_t prev_evicted_pte;
+    bool evicted;
+    LayerDramPolicy::RemovedSlotSnapshot dram_undo;
+    std::vector<HbmFreqUndo> freq_undos;
 };
 
 struct MFlashUnifiedEngine {
     UnifiedConfig cfg{};
-    UnifiedProfile profile = PROFILE_EXACT;
-    SelectionMode sel_mode = SEL_EXACT_TWOPASS;
-    PayloadFmt payload_fmt = FMT_FP8_4K;
-    IndexFmt index_fmt = IDX_FP8_320B;
-    EvictionPolicy dram_policy = EVICT_2BIT_CLOCK;
 
     uint32_t num_qsa_layers = MFLASH_U_NUM_QSA_LAYERS;
     uint32_t max_bs = MFLASH_U_MAX_BS;
     uint32_t max_logical_blks = MFLASH_U_DEFAULT_MAX_LOGICAL_BLKS;
     uint32_t hbm_slots_total = 0U;
     uint32_t hbm_slots_per_layer = 0U;
-    uint32_t spec_hbm_slots_per_bank = 0U;
     uint32_t decode_free_per_layer = MFLASH_U_MAX_DECODE_FREE;
     uint32_t uva_ctas = 256U;
     uint32_t io_workers = U_MAX_IO_WORKERS;
@@ -1674,74 +2060,58 @@ struct MFlashUnifiedEngine {
     uint16_t *d_fp8_lut = nullptr;
     uint64_t lut_gen = 0ULL;
 
-    // Tier-1 NUMA-0 Pinned DRAM Pool + Dynamic External Touch Bitmap
+    // Tier-2 NUMA-0 Pinned DRAM Pool + Dynamic External Touch Bitmap
     uint8_t *h_dram_pool = nullptr;
     uint8_t *d_dram_pool = nullptr;
     bool dram_pool_registered = false;
     size_t dram_pool_bytes = 0ULL;
-    uint32_t dram_slot_bytes = MFLASH_U_FP8_BLOCK_BYTES;
     uint32_t dram_slots_total = 0U;
     uint32_t dram_slots_per_layer = 0U;
     uint32_t touched_words = 0U;
     uint32_t *d_dram_touched_bits = nullptr;
     uint32_t *h_dram_touched_bits = nullptr;
     uint32_t *d_host_dram_touched_bits = nullptr;
+    uint32_t hbm_touched_words = 0U;
+    uint32_t *d_hbm_touched_bits = nullptr;
+    uint32_t *h_hbm_touched_bits = nullptr;
+    uint32_t *d_host_hbm_touched_bits = nullptr;
 
-    // Sym-INT4 Scales (HBM or Pinned DRAM)
-    __half *d_logical_scales = nullptr;
-    __half *h_logical_scales = nullptr;
-    bool scales_on_hbm = true;
-    size_t scales_bytes = 0ULL;
-
-    // Phase 1 Speculative Double Buffer + Stream/Events
-    uint8_t *d_spec_hbm = nullptr;
-    uint8_t *d_spec_hbm_ext[MFLASH_U_NUM_QSA_LAYERS]{};
-    uint8_t *h_spec_staging = nullptr;
-    uint8_t *d_spec_staging = nullptr;
+    // Async Direct-UVA Stream & Events
     cudaStream_t s_uva = nullptr;
-    cudaEvent_t ev_p1_start[MFLASH_U_NUM_QSA_LAYERS]{};
-    cudaEvent_t ev_p1_done[MFLASH_U_NUM_QSA_LAYERS]{};
     cudaEvent_t ev_p2_uva_start[MFLASH_U_NUM_QSA_LAYERS]{};
     cudaEvent_t ev_p2_uva_done[MFLASH_U_NUM_QSA_LAYERS]{};
 
-    // Pinned Doorbells & Staging (ONLY h_staging + h_spec_staging registered with io_uring!)
+    // Pinned Doorbells & Staging (ONLY h_staging + ngram.h_staging registered with io_uring!)
     UnifiedLayerDoorbell *h_doorbells = nullptr;
     UnifiedLayerDoorbell *d_doorbells = nullptr;
+    CompactLayerCtrl *h_compact = nullptr;
+    CompactLayerCtrl *d_compact = nullptr;
     uint8_t *h_staging = nullptr;
     uint8_t *d_staging = nullptr;
 
     // Runtime Knobs & Mode
     int32_t *d_mode = nullptr;
-    int32_t *d_k_pre = nullptr;
     float *d_residency_bias = nullptr;
-    float *d_spec_bonus_scale = nullptr;
-    float *d_spec_bonus_pos = nullptr;
     float *d_bias_partial_sum = nullptr;
     uint32_t *d_bias_partial_cnt = nullptr;
-    RouteTier active_route = ROUTE_IDLE;
-    RouteTier prepared_route = ROUTE_IDLE;
+    CacheTierState active_tier = CACHE_IDLE;
+    CacheTierState prepared_tier = CACHE_IDLE;
     float residency_bias = 0.0f;
-    float spec_bonus_scale = 0.35f;
-    int32_t k_pre = MFLASH_U_TOPK_BLKS;
-    uint32_t max_spec_ssd_blks = 0U;
-    int32_t max_gap_p1 = 0;
-    int32_t max_gap_p2 = 1;
+    int32_t max_gap = 1;
 
     // Control & Telemetry Device Arrays
     uint64_t *d_layer_seq = nullptr;
-    uint64_t *d_spec_layer_seq = nullptr;
     uint64_t *d_wait_ns = nullptr;
     uint64_t *d_uva_t0_ns = nullptr;
     uint64_t *d_uva_wait_ns = nullptr;
     uint64_t *d_steps = nullptr;
+    uint32_t *h_timeout_flag = nullptr;
     uint32_t *d_timeout_flag = nullptr;
     uint64_t *d_stat_hbm_hits = nullptr;
     uint64_t *d_stat_dram_hits = nullptr;
-    uint64_t *d_stat_spec_hits = nullptr;
     uint64_t *d_stat_gpu_bypass_steps = nullptr;
     uint32_t *d_tmp_hbm_cnt = nullptr;
     uint32_t *d_tmp_dram_cnt = nullptr;
-    uint32_t *d_tmp_spec_cnt = nullptr;
 
     uint32_t *d_cur_miss_count = nullptr;
     uint32_t *d_cur_valid_counts = nullptr;
@@ -1756,32 +2126,51 @@ struct MFlashUnifiedEngine {
 
     int32_t *d_layer_blk_ids = nullptr;
     int32_t *d_page_table = nullptr;
-    int32_t *d_spec_slot = nullptr;
-    int32_t *d_spec_prev_lidx = nullptr;
-    uint32_t *d_cur_spec_mc = nullptr;
-    uint32_t *d_p1_dram_cnt = nullptr;
-    uint32_t *d_p1_ssd_cnt = nullptr;
-    uint32_t *d_p1_woke_cpu = nullptr;
-    UnifiedDramWorkItem *d_p1_dram_worklist = nullptr;
 
     uint32_t *d_layer_bypass = nullptr;
     uint32_t *d_layer_was_dirty = nullptr;
     uint32_t *d_flush_pending = nullptr;
     int32_t *d_req_base_blk = nullptr;
+    uint32_t *h_decode_free_head = nullptr;
     uint32_t *d_decode_free_head = nullptr;
     uint32_t *d_decode_free_pool = nullptr;
+    PtDelta *h_decode_allocs = nullptr;
+    PtDelta *d_decode_allocs = nullptr;
+    uint32_t host_decode_free_synced[MFLASH_U_NUM_QSA_LAYERS]{};
+
+    // Speculative Verify & Commit State
+    std::atomic<bool> verify_initialized{false};
+    uint32_t verify_max_rows = 0U;
+    uint32_t verify_max_k = MFLASH_U_MAX_VERIFY_K;
+    uint32_t verify_dram_hbm_slots = 0U;
+    uint8_t *d_verify_kv = nullptr;
+    uint32_t *d_verify_dedup_slot = nullptr;
+    int32_t *d_verify_dedup_lidxs = nullptr;
+    uint32_t *d_verify_dedup_cnt = nullptr;
+    uint32_t *d_verify_dram_cnt = nullptr;
+    uint32_t *d_verify_miss_cnt = nullptr;
+    uint32_t *d_verify_aborted = nullptr;
+    uint32_t *d_verify_force_cpu = nullptr;
+    uint32_t *d_verify_need_cpu = nullptr;
+    UnifiedDramWorkItem *d_verify_dram_worklist = nullptr;
+    uint8_t *d_verify_dram_hbm = nullptr;
+    int32_t *d_verify_row_bids = nullptr;
+    uint32_t *d_verify_row_valid_counts = nullptr;
+    uint64_t *d_verify_layer_seq = nullptr;
+    uint64_t *d_verify_flush_head = nullptr;
+    uint32_t *d_verify_flush_touched = nullptr;
+    VerifyMissDoorbell *h_verify_miss_db = nullptr;
+    VerifyMissDoorbell *d_verify_miss_db = nullptr;
+    VerifyFlushLayerRing *h_verify_flush_rings = nullptr;
+    VerifyFlushLayerRing *d_verify_flush_rings = nullptr;
+    uint64_t last_verify_posted_seq[MFLASH_U_NUM_QSA_LAYERS]{};
+    uint64_t last_verify_flush_seq[MFLASH_U_NUM_QSA_LAYERS]{};
 
     // Prefill scratch / bounce buffers
     uint8_t *h_pf_bounce = nullptr;
     size_t pf_bounce_bytes = 0ULL;
-    uint8_t *d_pf_int4_scratch = nullptr;
-    size_t pf_int4_scratch_bytes = 0ULL;
     uint8_t *d_pf_read_scratch = nullptr;
     size_t pf_read_scratch_bytes = 0ULL;
-    int32_t *d_pf_lidxs = nullptr;
-    uint32_t *d_pf_hslots = nullptr;
-    size_t pf_lidx_cap = 0ULL;
-    size_t pf_hslots_cap = 0ULL;
 
     // Host Control Plane (NO h_lba_to_lidx / h_lba_to_qidx reverse tables!)
     std::vector<int32_t> h_page_table;
@@ -1791,21 +2180,21 @@ struct MFlashUnifiedEngine {
     std::vector<HbmSlotMeta> hbm_meta;
     uint32_t hbm_free_cursor[MFLASH_U_NUM_QSA_LAYERS]{};
     uint32_t hbm_clock_hand[MFLASH_U_NUM_QSA_LAYERS]{};
+    uint32_t hbm_decode_pool_start[MFLASH_U_NUM_QSA_LAYERS]{};
+    uint32_t hbm_decode_pool_cnt[MFLASH_U_NUM_QSA_LAYERS]{};
 
     LayerDramPolicy dram_policies[MFLASH_U_NUM_QSA_LAYERS];
     LayerPtDeltaBuilder delta_builders[MFLASH_U_NUM_QSA_LAYERS];
-    Int4SectorPairer sector_pairer;
 
-    std::vector<int32_t> spec_slot_of_lidx;
-    std::vector<int32_t> cur_spec_lidxs[MFLASH_U_NUM_QSA_LAYERS];
-    std::vector<IoSpan> p1_spans_tmp[MFLASH_U_NUM_QSA_LAYERS];
+    bool step_txn_open[MFLASH_U_NUM_QSA_LAYERS]{};
+    uint32_t step_prev_delta_cnt[MFLASH_U_NUM_QSA_LAYERS]{};
+    std::vector<HbmAllocUndo> step_hbm_undos[MFLASH_U_NUM_QSA_LAYERS];
 
     int32_t req_base_blk[MFLASH_U_MAX_BS]{};
     int32_t req_prefill_blks[MFLASH_U_MAX_BS]{};
     int32_t req_saved_blks[MFLASH_U_MAX_BS]{};
     int32_t next_logical_cursor = 0;
     uint32_t host_pin_seq = 1U;
-    uint64_t hbm_step_seq[MFLASH_U_NUM_QSA_LAYERS]{};
 
     // 8 Parallel io_uring Workers pinned to NUMA Node 1
     UringRing rings[U_MAX_IO_WORKERS];
@@ -1820,8 +2209,10 @@ struct MFlashUnifiedEngine {
     uint8_t *cur_buf_base = nullptr;
     uint16_t cur_buf_idx = 0U;
     bool cur_use_fixed_buf = true;
+    int cur_target_fd = -1;
     std::atomic<uint32_t> io_workers_done{0U};
     std::atomic<int> io_worker_err{0};
+    std::mutex uring_read_mutex;
 
     // 512 KiB Deferred Append Flush Writer Thread
     FlushJob *flush_ring = nullptr;
@@ -1846,34 +2237,110 @@ struct MFlashUnifiedEngine {
     std::atomic<bool> drain_mb_ack{false};
 
     uint64_t last_posted_seq[MFLASH_U_NUM_QSA_LAYERS]{};
-    uint64_t last_spec_posted_seq[MFLASH_U_NUM_QSA_LAYERS]{};
     uint64_t last_flush_seq[MFLASH_U_NUM_QSA_LAYERS][MFLASH_U_MAX_BS]{};
-    bool phase1_done_for_step[MFLASH_U_NUM_QSA_LAYERS]{};
 
     std::vector<uint32_t> cur_write_alloc_slots[MFLASH_U_NUM_QSA_LAYERS];
     uint32_t cur_write_alloc_cnt[MFLASH_U_NUM_QSA_LAYERS]{};
     uint8_t *cur_write_alloc_buf[MFLASH_U_NUM_QSA_LAYERS]{};
 
     std::vector<MissReq> miss_reqs_tmp;
-    std::vector<P1AdmitReq> p1_admit_tmp;
     std::vector<IoSpan> spans_tmp;
     std::vector<uint32_t> miss_offs_tmp;
-    std::vector<SpecCand> spec_cands_tmp;
-    std::vector<SpecCand> spec_chosen_tmp;
-    std::vector<uint32_t> spec_by_b_cnt;
-    std::vector<uint32_t> spec_by_b_off;
 
     // CPU-side Stats (merged with GPU bypass stats in get_stats)
     std::atomic<uint64_t> stat_cpu_hbm_hits{0ULL};
     std::atomic<uint64_t> stat_cpu_dram_hits{0ULL};
-    std::atomic<uint64_t> stat_cpu_spec_hits{0ULL};
-    std::atomic<uint64_t> stat_spec_ssd_misses{0ULL};
-    std::atomic<uint64_t> stat_delta_ssd_misses{0ULL};
+    std::atomic<uint64_t> stat_ssd_misses{0ULL};
     std::atomic<uint64_t> stat_hbm_evictions{0ULL};
     std::atomic<uint64_t> stat_spans{0ULL};
     std::atomic<double> stat_bg_lru_us{0.0};
     std::atomic<double> stat_bg_uring_us{0.0};
     std::atomic<double> stat_bg_flush_us{0.0};
+
+    // Unified 4-Way N-gram SSD Cache State (shares poller & 8-ring io_uring SQPOLL pool)
+    struct MFlashNgramState {
+        std::atomic<bool> attached{false};
+        int fd = -1;
+        uint64_t num_rows = 0ULL;
+        uint64_t file_bytes = 0ULL;
+        uint8_t *h_cache = nullptr;
+        uint8_t *d_cache = nullptr;
+        size_t cache_mmap_bytes = 0ULL;
+        uint8_t *h_staging = nullptr;
+        uint16_t buf_idx = 0U;
+        NgramDoorbell *h_db = nullptr;
+        NgramDoorbell *d_db = nullptr;
+        uint32_t *d_tags = nullptr;
+        uint64_t *d_seq = nullptr;
+        uint32_t *d_timeout_flag = nullptr;
+        uint64_t *d_stat_gathers = nullptr;
+        uint64_t *d_stat_cache_hits = nullptr;
+        uint64_t *d_stat_decode_gathers = nullptr;
+        uint64_t last_posted_seq = 0ULL;
+        NgramSetCache cache;
+
+        int64_t *h_pf_ids = nullptr;
+        uint8_t *h_pf_fp8 = nullptr;
+        NgramTagDelta *h_pf_deltas = nullptr;
+        uint8_t *d_pf_fp8 = nullptr;
+        NgramTagDelta *d_pf_deltas = nullptr;
+        size_t pf_row_cap = 0ULL;
+        size_t pf_delta_cap = 0ULL;
+
+        std::atomic<bool> reg_req{false};
+        std::atomic<bool> reg_ack{false};
+        std::atomic<int> reg_rc{0};
+        std::atomic<bool> prefill_req{false};
+        std::atomic<bool> prefill_ack{false};
+        uint32_t prefill_n_rows = 0U;
+        uint32_t prefill_n_deltas = 0U;
+        int prefill_rc = 0;
+
+        std::vector<std::pair<uint64_t, uint32_t>> pf_miss_tmp;
+        std::vector<uint64_t> pf_secs_tmp;
+        std::vector<IoSpan> spans_tmp;
+        std::vector<NgramTagDelta> deltas_tmp;
+
+        std::atomic<uint64_t> stat_cpu_hits{0ULL};
+        std::atomic<uint64_t> stat_cpu_misses{0ULL};
+        std::atomic<uint64_t> stat_unique_sectors{0ULL};
+        std::atomic<uint64_t> stat_io_spans{0ULL};
+        std::atomic<uint64_t> stat_evictions{0ULL};
+        std::atomic<uint64_t> stat_prefill_gathers{0ULL};
+        std::atomic<double> stat_io_wait_us{0.0};
+
+        void destroy() {
+            attached.store(false, std::memory_order_release);
+            if (fd >= 0) { close(fd); fd = -1; }
+            if (h_staging) { free(h_staging); h_staging = nullptr; }
+            if (h_db) { cudaHostUnregister(h_db); free(h_db); h_db = nullptr; }
+            d_db = nullptr;
+            if (h_cache) {
+                cudaHostUnregister(h_cache);
+                munmap(h_cache, cache_mmap_bytes);
+                h_cache = nullptr;
+            }
+            d_cache = nullptr;
+            cache_mmap_bytes = 0ULL;
+            if (d_tags) { cudaFree(d_tags); d_tags = nullptr; }
+            if (d_seq) { cudaFree(d_seq); d_seq = nullptr; }
+            if (d_timeout_flag) { cudaFree(d_timeout_flag); d_timeout_flag = nullptr; }
+            if (d_stat_gathers) { cudaFree(d_stat_gathers); d_stat_gathers = nullptr; }
+            if (d_stat_cache_hits) { cudaFree(d_stat_cache_hits); d_stat_cache_hits = nullptr; }
+            if (d_stat_decode_gathers) { cudaFree(d_stat_decode_gathers); d_stat_decode_gathers = nullptr; }
+            if (h_pf_ids) { cudaFreeHost(h_pf_ids); h_pf_ids = nullptr; }
+            if (h_pf_fp8) { cudaFreeHost(h_pf_fp8); h_pf_fp8 = nullptr; }
+            if (h_pf_deltas) { cudaFreeHost(h_pf_deltas); h_pf_deltas = nullptr; }
+            if (d_pf_fp8) { cudaFree(d_pf_fp8); d_pf_fp8 = nullptr; }
+            if (d_pf_deltas) { cudaFree(d_pf_deltas); d_pf_deltas = nullptr; }
+            pf_row_cap = 0ULL;
+            pf_delta_cap = 0ULL;
+            last_posted_seq = 0ULL;
+            num_rows = 0ULL;
+            file_bytes = 0ULL;
+            cache.reset();
+        }
+    } ngram;
 };
 
 static inline void first_touch_on_cpu(void *ptr, size_t bytes, int cpu_id, int numa_node) {
@@ -1990,7 +2457,7 @@ static void *io_worker_loop(void *arg) {
                 const uint32_t end = static_cast<uint32_t>((static_cast<uint64_t>(total) * (wid + 1)) / static_cast<uint64_t>(n_act));
                 if (end > start) {
                     const int rc = e->rings[wid].submit_and_reap_spans(
-                        e->ssd_fd, e->cur_spans + start, end - start,
+                        e->cur_target_fd, e->cur_spans + start, end - start,
                         e->cur_buf_base, e->cur_buf_idx, e->cur_use_fixed_buf
                     );
                     if (rc != 0) e->io_worker_err.store(rc, std::memory_order_release);
@@ -2014,14 +2481,17 @@ static int parallel_uring_read_spans(
     uint32_t n_spans,
     uint8_t *buf_base,
     uint16_t buf_idx = 0U,
-    bool use_fixed_buf = true
+    bool use_fixed_buf = true,
+    int target_fd = -1
 ) {
-    if (n_spans == 0U || e->ssd_fd < 0) return 0;
+    const int fd = (target_fd >= 0) ? target_fd : e->ssd_fd;
+    if (n_spans == 0U || fd < 0) return 0;
+    std::lock_guard<std::mutex> read_lock(e->uring_read_mutex);
     int n_act = 1;
     if (n_spans >= 16U && n_spans < 128U) n_act = std::min<int>(4, static_cast<int>(e->io_workers));
     else if (n_spans >= 128U) n_act = static_cast<int>(e->io_workers);
     if (n_act <= 1) {
-        return e->rings[0].submit_and_reap_spans(e->ssd_fd, spans, n_spans, buf_base, buf_idx, use_fixed_buf);
+        return e->rings[0].submit_and_reap_spans(fd, spans, n_spans, buf_base, buf_idx, use_fixed_buf);
     }
 
     e->cur_spans = spans;
@@ -2030,6 +2500,7 @@ static int parallel_uring_read_spans(
     e->cur_buf_base = buf_base;
     e->cur_buf_idx = buf_idx;
     e->cur_use_fixed_buf = use_fixed_buf;
+    e->cur_target_fd = fd;
     const bool prev_awake = e->io_workers_awake.exchange(true, std::memory_order_acq_rel);
     e->io_workers_done.store(0U, std::memory_order_release);
     e->io_worker_err.store(0, std::memory_order_release);
@@ -2038,13 +2509,13 @@ static int parallel_uring_read_spans(
 
     const uint32_t end0 = static_cast<uint32_t>(static_cast<uint64_t>(n_spans) / static_cast<uint64_t>(n_act));
     if (end0 > 0U) {
-        const int rc0 = e->rings[0].submit_and_reap_spans(e->ssd_fd, spans, end0, buf_base, buf_idx, use_fixed_buf);
+        const int rc0 = e->rings[0].submit_and_reap_spans(fd, spans, end0, buf_base, buf_idx, use_fixed_buf);
         if (rc0 != 0) e->io_worker_err.store(rc0, std::memory_order_release);
     }
     while (e->io_workers_done.load(std::memory_order_acquire) < static_cast<uint32_t>(n_act - 1)) {
         CPU_PAUSE();
     }
-    if (!prev_awake && e->active_route != ROUTE_TRITIER_SPILL) {
+    if (!prev_awake && e->active_tier != CACHE_SPILL_NVME) {
         e->io_workers_awake.store(false, std::memory_order_release);
     }
     return e->io_worker_err.load(std::memory_order_acquire);
@@ -2149,7 +2620,8 @@ static uint32_t hbm_clock_alloc_slot(
     uint32_t pin_seq,
     uint8_t init_freq,
     uint8_t init_pin,
-    bool emit_delta
+    bool emit_delta,
+    std::vector<HbmAllocUndo> *undo_log = nullptr
 ) {
     const uint32_t spl = e->hbm_slots_per_layer;
     if (spl == 0U) return 0xFFFFFFFFU;
@@ -2159,16 +2631,26 @@ static uint32_t hbm_clock_alloc_slot(
     if (delta != nullptr && !delta->has_room(2U)) return 0xFFFFFFFFU;
     if (init_freq > 3U) init_freq = 3U;
 
+    const int32_t orig_new_pte = (new_lidx >= 0 && static_cast<uint32_t>(new_lidx) < e->max_logical_blks) ? pt[new_lidx] : -1;
+
     // Strict HBM ∩ DRAM = empty exclusion
-    e->dram_policies[q_idx].remove_logical(new_lidx, pt, delta);
+    const LayerDramPolicy::RemovedSlotSnapshot dram_snap = (undo_log != nullptr)
+        ? e->dram_policies[q_idx].remove_logical_with_undo(new_lidx, pt, delta)
+        : (e->dram_policies[q_idx].remove_logical(new_lidx, pt, delta), LayerDramPolicy::RemovedSlotSnapshot{});
 
     if (e->hbm_free_cursor[q_idx] < spl) {
+        const uint32_t prev_fc = e->hbm_free_cursor[q_idx];
         const uint32_t local = e->hbm_free_cursor[q_idx]++;
         const uint32_t gslot = layer_base + local;
         HbmSlotMeta &m = e->hbm_meta[gslot];
+        if (undo_log != nullptr) {
+            undo_log->push_back(HbmAllocUndo{
+                gslot, m, e->hbm_clock_hand[q_idx], prev_fc,
+                new_lidx, orig_new_pte, -1, false, dram_snap, {}
+            });
+        }
         m.logical_idx = new_lidx;
         m.batch_pin_seq = pin_seq;
-        m.min_evict_step = 0ULL;
         m.freq = init_freq;
         m.pinned = init_pin;
         pt[new_lidx] = static_cast<int32_t>(gslot);
@@ -2176,33 +2658,38 @@ static uint32_t hbm_clock_alloc_slot(
         return gslot;
     }
 
-    uint32_t hand = e->hbm_clock_hand[q_idx];
+    const uint32_t prev_hand = e->hbm_clock_hand[q_idx];
+    uint32_t hand = prev_hand;
     const uint32_t max_scan = spl * 4U;
-    const uint64_t cur_step = e->hbm_step_seq[q_idx];
     bool found = false;
+    bool saw_evictable = false;
     uint32_t victim_local = hand;
+    std::vector<HbmFreqUndo> freq_undos;
 
     for (uint32_t scanned = 0; scanned < max_scan; ++scanned) {
         const uint32_t gslot = layer_base + hand;
         HbmSlotMeta &m = e->hbm_meta[gslot];
         const uint32_t next_h = (hand + 1U < spl) ? (hand + 1U) : 0U;
-        if (!m.pinned && m.batch_pin_seq != pin_seq && cur_step >= m.min_evict_step) {
+        if (!m.pinned && m.batch_pin_seq != pin_seq) {
+            saw_evictable = true;
             if (m.freq == 0U) {
                 victim_local = hand;
                 hand = next_h;
                 found = true;
                 break;
             }
+            if (undo_log != nullptr) freq_undos.push_back(HbmFreqUndo{gslot, m.freq});
             --m.freq;
         }
         hand = next_h;
+        if (scanned + 1U == spl && !saw_evictable) break;
     }
     if (!found) {
         for (uint32_t k = 0; k < spl; ++k) {
             const uint32_t gslot = layer_base + hand;
             const HbmSlotMeta &m = e->hbm_meta[gslot];
             const uint32_t next_h = (hand + 1U < spl) ? (hand + 1U) : 0U;
-            if (!m.pinned && m.batch_pin_seq != pin_seq && cur_step >= m.min_evict_step) {
+            if (!m.pinned && m.batch_pin_seq != pin_seq) {
                 victim_local = hand;
                 hand = next_h;
                 found = true;
@@ -2216,7 +2703,7 @@ static uint32_t hbm_clock_alloc_slot(
             const uint32_t gslot = layer_base + hand;
             const HbmSlotMeta &m = e->hbm_meta[gslot];
             const uint32_t next_h = (hand + 1U < spl) ? (hand + 1U) : 0U;
-            if (m.batch_pin_seq != pin_seq && cur_step >= m.min_evict_step) {
+            if (m.batch_pin_seq != pin_seq) {
                 victim_local = hand;
                 hand = next_h;
                 found = true;
@@ -2226,20 +2713,30 @@ static uint32_t hbm_clock_alloc_slot(
         }
     }
     if (!found) {
+        for (size_t fi = freq_undos.size(); fi > 0U; --fi) {
+            e->hbm_meta[freq_undos[fi - 1U].gslot].freq = freq_undos[fi - 1U].prev_freq;
+        }
+        e->dram_policies[q_idx].restore_removed_slot(dram_snap, pt);
         return 0xFFFFFFFFU;
     }
 
     e->hbm_clock_hand[q_idx] = hand;
     const uint32_t victim_gslot = layer_base + victim_local;
     HbmSlotMeta &vs = e->hbm_meta[victim_gslot];
-    if (vs.logical_idx >= 0) {
+    const bool did_evict = (vs.logical_idx >= 0);
+    if (undo_log != nullptr) {
+        undo_log->push_back(HbmAllocUndo{
+            victim_gslot, vs, prev_hand, e->hbm_free_cursor[q_idx],
+            new_lidx, orig_new_pte, did_evict ? pt[vs.logical_idx] : -1, did_evict, dram_snap, std::move(freq_undos)
+        });
+    }
+    if (did_evict) {
         pt[vs.logical_idx] = -1;
         if (delta) delta->mark_dirty(vs.logical_idx);
         e->stat_hbm_evictions.fetch_add(1ULL, std::memory_order_relaxed);
     }
     vs.logical_idx = new_lidx;
     vs.batch_pin_seq = pin_seq;
-    vs.min_evict_step = 0ULL;
     vs.freq = init_freq;
     vs.pinned = init_pin;
     pt[new_lidx] = static_cast<int32_t>(victim_gslot);
@@ -2248,24 +2745,118 @@ static uint32_t hbm_clock_alloc_slot(
 }
 
 static inline uint32_t contiguous_or_alloc_lba(MFlashUnifiedEngine *e, int q_idx, int32_t lidx) {
-    const uint32_t stride = mflash_u_lba_stride(e->payload_fmt, e->max_logical_blks);
+    const uint32_t stride = mflash_u_lba_stride(e->max_logical_blks);
     if (static_cast<uint64_t>(e->num_qsa_layers) * static_cast<uint64_t>(stride) <= e->num_ssd_sectors &&
         lidx >= 0 && static_cast<uint32_t>(lidx) < e->max_logical_blks) {
-        return mflash_u_logical_to_lba(e->payload_fmt, e->max_logical_blks, q_idx, lidx, nullptr);
+        return mflash_u_logical_to_lba(e->max_logical_blks, q_idx, lidx);
     }
     if (e->ssd_cursor >= e->num_ssd_sectors) e->ssd_cursor = 0ULL;
     return static_cast<uint32_t>(e->ssd_cursor++);
 }
 
-// ======================== Poller: Drain Flushes, Phase 1, Phase 2 ========================
+// ======================== Poller: Drain Flushes & Decode Misses ========================
 
-static void drain_layer_flushes(MFlashUnifiedEngine *e, int q_idx, uint32_t pin_seq, UnifiedLayerDoorbell *db, bool alloc_hbm = true) {
+static void rollback_layer_step_tx(MFlashUnifiedEngine *e, int q_idx) {
+    int32_t *pt = &e->h_page_table[static_cast<size_t>(q_idx) * static_cast<size_t>(e->max_logical_blks)];
+    std::vector<HbmAllocUndo> &undos = e->step_hbm_undos[q_idx];
+    for (size_t ui = undos.size(); ui > 0U; --ui) {
+        const HbmAllocUndo &u = undos[ui - 1U];
+        if (u.new_lidx >= 0 && static_cast<uint32_t>(u.new_lidx) < e->max_logical_blks) {
+            pt[u.new_lidx] = u.prev_new_pte;
+        }
+        if (u.evicted && u.prev_meta.logical_idx >= 0 && static_cast<uint32_t>(u.prev_meta.logical_idx) < e->max_logical_blks) {
+            pt[u.prev_meta.logical_idx] = u.prev_evicted_pte;
+            e->stat_hbm_evictions.fetch_sub(1ULL, std::memory_order_relaxed);
+        }
+        e->hbm_meta[u.gslot] = u.prev_meta;
+        for (size_t fi = u.freq_undos.size(); fi > 0U; --fi) {
+            e->hbm_meta[u.freq_undos[fi - 1U].gslot].freq = u.freq_undos[fi - 1U].prev_freq;
+        }
+        e->hbm_clock_hand[q_idx] = u.prev_hand;
+        e->hbm_free_cursor[q_idx] = u.prev_free_cursor;
+        e->dram_policies[q_idx].restore_removed_slot(u.dram_undo, pt);
+    }
+    undos.clear();
+    e->delta_builders[q_idx].rollback_to(e->step_prev_delta_cnt[q_idx]);
+    e->cur_write_alloc_cnt[q_idx] = 0U;
+    e->cur_write_alloc_slots[q_idx].clear();
+    e->h_doorbells[q_idx].host_pt_dirty = (e->step_prev_delta_cnt[q_idx] > 0U) ? 1U : 0U;
+    e->step_txn_open[q_idx] = false;
+}
+
+static void sync_gpu_decode_allocs(MFlashUnifiedEngine *e, int q_idx, uint32_t pin_seq) {
+    if (e->h_decode_free_head == nullptr || e->h_decode_allocs == nullptr || e->decode_free_per_layer == 0U) return;
+    const uint32_t raw_head = *reinterpret_cast<const volatile uint32_t *>(&e->h_decode_free_head[q_idx]);
+    const uint32_t cur_head = std::min<uint32_t>(raw_head, e->decode_free_per_layer);
+    if (cur_head <= e->host_decode_free_synced[q_idx]) return;
+    int32_t *pt_layer = &e->h_page_table[static_cast<size_t>(q_idx) * static_cast<size_t>(e->max_logical_blks)];
+    uint8_t *ac_layer = &e->h_access_cnt[static_cast<size_t>(q_idx) * static_cast<size_t>(e->max_logical_blks)];
+    const size_t base_off = static_cast<size_t>(q_idx) * MFLASH_U_MAX_DECODE_FREE;
+    for (uint32_t i = e->host_decode_free_synced[q_idx]; i < cur_head; ++i) {
+        const PtDelta a = e->h_decode_allocs[base_off + i];
+        if (a.lidx >= 0 && static_cast<uint32_t>(a.lidx) < e->max_logical_blks && a.new_pte >= 0) {
+            pt_layer[a.lidx] = a.new_pte;
+            ac_layer[a.lidx] = 2U;
+            const uint32_t gslot = static_cast<uint32_t>(a.new_pte);
+            if (gslot < e->hbm_slots_total) {
+                // GPU decode-free blocks have no NVMe copy; permanently pin them in HBM until reset/prepare_decode.
+                e->hbm_meta[gslot] = HbmSlotMeta{a.lidx, pin_seq, 3U, 1U, {}};
+            }
+        }
+    }
+    e->host_decode_free_synced[q_idx] = cur_head;
+}
+
+static void drain_verify_layer_flushes(
+    MFlashUnifiedEngine *e,
+    int q_idx,
+    uint32_t pin_seq,
+    bool alloc_hbm = false,
+    std::vector<HbmAllocUndo> *undo_log = nullptr
+) {
+    if (!e->verify_initialized.load(std::memory_order_acquire) || e->h_verify_flush_rings == nullptr) return;
     uint8_t *ac_layer = &e->h_access_cnt[static_cast<size_t>(q_idx) * static_cast<size_t>(e->max_logical_blks)];
     uint32_t *lba_layer = &e->h_lba_table[static_cast<size_t>(q_idx) * static_cast<size_t>(e->max_logical_blks)];
-    int32_t *pt_layer = &e->h_page_table[static_cast<size_t>(q_idx) * static_cast<size_t>(e->max_logical_blks)];
     uint8_t *wa_buf = e->cur_write_alloc_buf[q_idx];
-    const uint32_t stride_lba = mflash_u_lba_stride(e->payload_fmt, e->max_logical_blks);
-    const bool use_contig = (static_cast<uint64_t>(e->num_qsa_layers) * static_cast<uint64_t>(stride_lba) <= e->num_ssd_sectors);
+    VerifyFlushLayerRing *ring = &e->h_verify_flush_rings[q_idx];
+
+    while (true) {
+        const uint64_t next_seq = e->last_verify_flush_seq[q_idx] + 1ULL;
+        const uint32_t rslot = static_cast<uint32_t>(e->last_verify_flush_seq[q_idx] & (MFLASH_U_VERIFY_FLUSH_CAP - 1U));
+        const VerifyFlushEntry *ent = &ring->entries[rslot];
+        if (*reinterpret_cast<const volatile uint64_t *>(&ent->seq) != next_seq) break;
+        std::atomic_thread_fence(std::memory_order_acquire);
+
+        const int32_t r_slot = ent->req_slot;
+        const int32_t bid = ent->bid;
+        if (r_slot > 0 && static_cast<uint32_t>(r_slot) < e->max_bs && bid >= 0) {
+            const int32_t lidx = e->req_base_blk[r_slot] + bid;
+            if (lidx >= 0 && static_cast<uint32_t>(lidx) < e->max_logical_blks) {
+                if (bid + 1 > e->req_saved_blks[r_slot]) e->req_saved_blks[r_slot] = bid + 1;
+                const uint32_t lba = contiguous_or_alloc_lba(e, q_idx, lidx);
+                lba_layer[lidx] = lba;
+                ac_layer[lidx] = 2U;
+                if (alloc_hbm && wa_buf != nullptr) {
+                    const uint32_t slot = hbm_clock_alloc_slot(e, q_idx, lidx, pin_seq, 3U, (bid < 16) ? 1U : 0U, true, undo_log);
+                    if (slot != 0xFFFFFFFFU) {
+                        const uint32_t idx = e->cur_write_alloc_cnt[q_idx]++;
+                        memcpy(wa_buf + static_cast<size_t>(idx) * MFLASH_U_FP8_BLOCK_BYTES, ent->fp8_blk, MFLASH_U_FP8_BLOCK_BYTES);
+                        e->cur_write_alloc_slots[q_idx].push_back(slot);
+                    }
+                }
+                enqueue_async_flush(e, lba, ent->fp8_blk);
+            }
+        }
+        e->last_verify_flush_seq[q_idx] = next_seq;
+    }
+}
+
+static void drain_layer_flushes(MFlashUnifiedEngine *e, int q_idx, uint32_t pin_seq, UnifiedLayerDoorbell *db, bool alloc_hbm = true, std::vector<HbmAllocUndo> *undo_log = nullptr) {
+    sync_gpu_decode_allocs(e, q_idx, pin_seq);
+    drain_verify_layer_flushes(e, q_idx, pin_seq, alloc_hbm, undo_log);
+    uint8_t *ac_layer = &e->h_access_cnt[static_cast<size_t>(q_idx) * static_cast<size_t>(e->max_logical_blks)];
+    uint32_t *lba_layer = &e->h_lba_table[static_cast<size_t>(q_idx) * static_cast<size_t>(e->max_logical_blks)];
+    uint8_t *wa_buf = e->cur_write_alloc_buf[q_idx];
 
     for (uint32_t b = 0; b < e->max_bs; ++b) {
         const uint64_t fseq = *reinterpret_cast<const volatile uint64_t *>(&db->slot_flush_seq[b]);
@@ -2277,26 +2868,12 @@ static void drain_layer_flushes(MFlashUnifiedEngine *e, int q_idx, uint32_t pin_
                 const int32_t lidx = e->req_base_blk[r_slot] + bid;
                 if (lidx >= 0 && static_cast<uint32_t>(lidx) < e->max_logical_blks) {
                     if (bid + 1 > e->req_saved_blks[r_slot]) e->req_saved_blks[r_slot] = bid + 1;
-                    uint32_t lba = 0U;
-                    if (e->payload_fmt == FMT_SYM_INT4_2K && !use_contig && (lidx & 1) != 0) {
-                        int32_t ev_l = -1;
-                        if (e->sector_pairer.has_dangling_even(r_slot, q_idx, &ev_l) && ev_l == lidx - 1 &&
-                            lba_layer[ev_l] != 0xFFFFFFFFU) {
-                            lba = lba_layer[ev_l];
-                        } else if (bid > 0 && lba_layer[lidx - 1] != 0xFFFFFFFFU) {
-                            lba = lba_layer[lidx - 1];
-                        } else {
-                            lba = contiguous_or_alloc_lba(e, q_idx, lidx);
-                        }
-                    } else {
-                        lba = contiguous_or_alloc_lba(e, q_idx, lidx);
-                    }
+                    const uint32_t lba = contiguous_or_alloc_lba(e, q_idx, lidx);
                     lba_layer[lidx] = lba;
                     ac_layer[lidx] = 2U;
 
-                    uint32_t slot = 0xFFFFFFFFU;
                     if (alloc_hbm) {
-                        slot = hbm_clock_alloc_slot(e, q_idx, lidx, pin_seq, 3U, (bid < 16) ? 1U : 0U, true);
+                        const uint32_t slot = hbm_clock_alloc_slot(e, q_idx, lidx, pin_seq, 3U, (bid < 16) ? 1U : 0U, true, undo_log);
                         if (slot != 0xFFFFFFFFU) {
                             const uint32_t idx = e->cur_write_alloc_cnt[q_idx]++;
                             memcpy(wa_buf + static_cast<size_t>(idx) * MFLASH_U_FP8_BLOCK_BYTES, db->flush_data[b], MFLASH_U_FP8_BLOCK_BYTES);
@@ -2304,47 +2881,7 @@ static void drain_layer_flushes(MFlashUnifiedEngine *e, int q_idx, uint32_t pin_
                         }
                     }
 
-                    if (e->payload_fmt == FMT_FP8_4K) {
-                        enqueue_async_flush(e, lba, db->flush_data[b]);
-                    } else {
-                        uint8_t int4_2k[MFLASH_U_INT4_BLOCK_BYTES];
-                        __half sc16[MFLASH_U_INT4_SCALES_PER_BLK];
-                        quantize_fp8_4k_to_int4_2k_cpu(db->flush_data[b], int4_2k, sc16);
-                        if (!e->scales_on_hbm && e->h_logical_scales != nullptr) {
-                            const size_t sc_off =
-                                (static_cast<size_t>(q_idx) * static_cast<size_t>(e->max_logical_blks) + static_cast<size_t>(lidx)) *
-                                MFLASH_U_INT4_SCALES_PER_BLK;
-                            memcpy(e->h_logical_scales + sc_off, sc16, MFLASH_U_INT4_SCALES_PER_BLK * sizeof(__half));
-                        }
-                        alignas(4096) uint8_t sector_4k[MFLASH_U_SECTOR_BYTES];
-                        uint32_t flush_lba = 0U;
-                        int32_t completed_even = -1;
-                        if (e->sector_pairer.submit_decode_2k(r_slot, q_idx, lidx, int4_2k, sector_4k, &flush_lba, &completed_even)) {
-                            flush_lba = lba;
-                            if (completed_even >= 0) {
-                                e->dram_policies[q_idx].unpin_logical(completed_even, pt_layer);
-                                const int32_t ev_pte = pt_layer[completed_even];
-                                if (ev_pte >= 0 && (ev_pte & MFLASH_U_PTE_TIER_DRAM_BIT) == 0) {
-                                    e->hbm_meta[static_cast<uint32_t>(ev_pte)].min_evict_step = 0ULL;
-                                }
-                            } else if ((lidx & 1) != 0 && e->ssd_fd >= 0) {
-                                // Preserve previously flushed even half on NVMe (e.g. after explicit drain/load_session)
-                                const uint32_t ft = (flush_lba < e->lba_flush_seq.size()) ? e->lba_flush_seq[flush_lba] : 0U;
-                                wait_flush_ticket(e, ft);
-                                alignas(4096) uint8_t prev_sec[MFLASH_U_SECTOR_BYTES];
-                                const ssize_t rr = pread(e->ssd_fd, prev_sec, MFLASH_U_SECTOR_BYTES,
-                                                         static_cast<off_t>(flush_lba) * static_cast<off_t>(MFLASH_U_SECTOR_BYTES));
-                                if (rr == static_cast<ssize_t>(MFLASH_U_SECTOR_BYTES)) {
-                                    memcpy(sector_4k, prev_sec, MFLASH_U_INT4_BLOCK_BYTES);
-                                }
-                            }
-                            enqueue_async_flush(e, flush_lba, sector_4k);
-                        } else if (alloc_hbm && slot != 0xFFFFFFFFU) {
-                            // Anti-Regression Invariant #5: 4-step pin on dangling even half
-                            e->hbm_meta[slot].min_evict_step = e->hbm_step_seq[q_idx] + 4ULL;
-                            e->dram_policies[q_idx].pin_logical_until(lidx, e->dram_policies[q_idx].step_seq() + 4ULL, pt_layer);
-                        }
-                    }
+                    enqueue_async_flush(e, lba, db->flush_data[b]);
                 }
             }
             e->last_flush_seq[q_idx][b] = fseq;
@@ -2352,201 +2889,7 @@ static void drain_layer_flushes(MFlashUnifiedEngine *e, int q_idx, uint32_t pin_
     }
 }
 
-static inline void clear_spec_map_for_layer(MFlashUnifiedEngine *e, int q_idx) {
-    if (e->spec_slot_of_lidx.empty()) return;
-    int32_t *smap = &e->spec_slot_of_lidx[static_cast<size_t>(q_idx) * static_cast<size_t>(e->max_logical_blks)];
-    for (int32_t lidx : e->cur_spec_lidxs[q_idx]) {
-        smap[lidx] = -1;
-    }
-    e->cur_spec_lidxs[q_idx].clear();
-}
-
-static void process_phase1(MFlashUnifiedEngine *e, int q_idx, uint64_t spseq) {
-    std::atomic_thread_fence(std::memory_order_acquire);
-    UnifiedLayerDoorbell *db = &e->h_doorbells[q_idx];
-    uint32_t bs = db->spec_batch_size;
-    if (bs > e->max_bs) bs = e->max_bs;
-    uint32_t k_pre = db->spec_k_pre;
-    if (k_pre > static_cast<uint32_t>(MFLASH_U_TOPK_BLKS)) k_pre = static_cast<uint32_t>(MFLASH_U_TOPK_BLKS);
-
-    const uint32_t dram_base = db->spec_pad[0];
-    const uint32_t spec_cap = e->spec_hbm_slots_per_bank;
-    const uint32_t avail_spec = (spec_cap > dram_base) ? (spec_cap - dram_base) : 0U;
-
-    e->host_pin_seq += 1U;
-    if (e->host_pin_seq == 0U) e->host_pin_seq = 1U;
-    const uint32_t pin_seq = e->host_pin_seq;
-    ++e->hbm_step_seq[q_idx];
-    e->dram_policies[q_idx].advance_step();
-
-    const int bank = q_idx & 1;
-    uint8_t *spec_stg_base = e->h_spec_staging + static_cast<size_t>(bank) * static_cast<size_t>(spec_cap) * MFLASH_U_SECTOR_BYTES;
-
-    const auto t0 = std::chrono::steady_clock::now();
-
-    clear_spec_map_for_layer(e, q_idx);
-    e->p1_spans_tmp[q_idx].clear();
-    e->cur_write_alloc_slots[q_idx].clear();
-    e->cur_write_alloc_cnt[q_idx] = 0U;
-
-    drain_layer_flushes(e, q_idx, pin_seq, db);
-
-    const int32_t *pt = &e->h_page_table[static_cast<size_t>(q_idx) * static_cast<size_t>(e->max_logical_blks)];
-    int32_t *smap = &e->spec_slot_of_lidx[static_cast<size_t>(q_idx) * static_cast<size_t>(e->max_logical_blks)];
-    const uint32_t *lba_layer = &e->h_lba_table[static_cast<size_t>(q_idx) * static_cast<size_t>(e->max_logical_blks)];
-
-    e->spec_cands_tmp.clear();
-    e->spec_by_b_cnt.assign(bs, 0U);
-
-    for (uint32_t b = 0; b < bs; ++b) {
-        const int32_t r_slot = db->spec_req_slots[b];
-        const int32_t slen = db->spec_seq_lens[b];
-        if (r_slot <= 0 || static_cast<uint32_t>(r_slot) >= e->max_bs || slen <= 4) continue;
-        const int32_t base = e->req_base_blk[r_slot];
-        const int32_t max_hist_blk = (slen - 1) >> 2;
-        const int32_t *b_in = &db->spec_blk_ids[static_cast<size_t>(b) * MFLASH_U_TOPK_BLKS];
-
-        for (uint32_t j = 0; j < k_pre; ++j) {
-            const int32_t raw_bid = b_in[j];
-            if (raw_bid < 0) continue;
-            const bool ssd_ok = (raw_bid & MFLASH_U_SPEC_BID_SSD_OK_BIT) != 0;
-            const int32_t bid = raw_bid & MFLASH_U_SPEC_BID_MASK;
-            if (bid < 0 || bid >= max_hist_blk) continue;
-            const int32_t lidx = base + bid;
-            if (lidx < 0 || static_cast<uint32_t>(lidx) >= e->max_logical_blks) continue;
-
-            const int32_t pte = pt[lidx];
-            if (pte >= 0) {
-                if ((pte & MFLASH_U_PTE_TIER_DRAM_BIT) == 0) {
-                    e->hbm_meta[static_cast<uint32_t>(pte)].batch_pin_seq = pin_seq;
-                }
-            } else if (smap[lidx] < 0 && ssd_ok) {
-                e->spec_cands_tmp.push_back({static_cast<uint16_t>(b), lidx, bid});
-                ++e->spec_by_b_cnt[b];
-            }
-        }
-    }
-
-    uint32_t ssd_cap = avail_spec;
-    if (e->max_spec_ssd_blks > 0U && e->max_spec_ssd_blks < ssd_cap) {
-        ssd_cap = e->max_spec_ssd_blks;
-    }
-
-    const uint32_t n_cands = static_cast<uint32_t>(e->spec_cands_tmp.size());
-    e->miss_reqs_tmp.clear();
-    uint32_t max_flush_ticket_needed = 0U;
-
-    if (n_cands > 0U && ssd_cap > 0U) {
-        if (n_cands <= ssd_cap) {
-            for (const auto &c : e->spec_cands_tmp) {
-                if (pt[c.lidx] >= 0 || smap[c.lidx] >= 0) continue;
-                const uint32_t lba = lba_layer[c.lidx];
-                const uint32_t ft = (lba < e->lba_flush_seq.size()) ? e->lba_flush_seq[lba] : 0U;
-                if (ft > max_flush_ticket_needed) max_flush_ticket_needed = ft;
-                const uint32_t cur_sidx = dram_base + static_cast<uint32_t>(e->miss_reqs_tmp.size());
-                smap[c.lidx] = static_cast<int32_t>(cur_sidx);
-                e->cur_spec_lidxs[q_idx].push_back(c.lidx);
-                e->miss_reqs_tmp.push_back({lba, cur_sidx, c.lidx, 0U});
-            }
-        } else {
-            e->spec_by_b_off.assign(bs + 1U, 0U);
-            for (uint32_t b = 0; b < bs; ++b) {
-                e->spec_by_b_off[b + 1U] = e->spec_by_b_off[b] + e->spec_by_b_cnt[b];
-            }
-            e->spec_chosen_tmp.resize(n_cands);
-            std::vector<uint32_t> curs = e->spec_by_b_off;
-            for (const auto &c : e->spec_cands_tmp) {
-                e->spec_chosen_tmp[curs[c.b]++] = c;
-            }
-            std::vector<uint32_t> pos_in_b = e->spec_by_b_off;
-            uint32_t picked = 0U;
-            bool any_left = true;
-            while (picked < ssd_cap && any_left) {
-                any_left = false;
-                for (uint32_t b = 0; b < bs && picked < ssd_cap; ++b) {
-                    if (pos_in_b[b] < e->spec_by_b_off[b + 1U]) {
-                        const auto &c = e->spec_chosen_tmp[pos_in_b[b]++];
-                        any_left = true;
-                        if (pt[c.lidx] >= 0 || smap[c.lidx] >= 0) continue;
-                        const uint32_t lba = lba_layer[c.lidx];
-                        const uint32_t ft = (lba < e->lba_flush_seq.size()) ? e->lba_flush_seq[lba] : 0U;
-                        if (ft > max_flush_ticket_needed) max_flush_ticket_needed = ft;
-                        const uint32_t cur_sidx = dram_base + static_cast<uint32_t>(e->miss_reqs_tmp.size());
-                        smap[c.lidx] = static_cast<int32_t>(cur_sidx);
-                        e->cur_spec_lidxs[q_idx].push_back(c.lidx);
-                        e->miss_reqs_tmp.push_back({lba, cur_sidx, c.lidx, 0U});
-                        ++picked;
-                    }
-                }
-            }
-        }
-    }
-
-    const auto t_lru1 = std::chrono::steady_clock::now();
-    wait_flush_ticket(e, max_flush_ticket_needed);
-
-    const uint32_t n_ssd = static_cast<uint32_t>(e->miss_reqs_tmp.size());
-    if (n_ssd > 0U) {
-        std::sort(e->miss_reqs_tmp.begin(), e->miss_reqs_tmp.end(),
-                  [](const MissReq &a, const MissReq &b) { return a.lba < b.lba; });
-        uint32_t stg_cur = 0U;
-        const uint32_t max_gap = (e->max_gap_p1 >= 0) ? static_cast<uint32_t>(e->max_gap_p1) : 0U;
-        e->spans_tmp.clear();
-        uint32_t i = 0U;
-        while (i < n_ssd) {
-            const uint32_t lba0 = e->miss_reqs_tmp[i].lba;
-            uint32_t j = i;
-            while (j + 1U < n_ssd) {
-                const uint32_t nlba = e->miss_reqs_tmp[j + 1U].lba;
-                const uint32_t plba = e->miss_reqs_tmp[j].lba;
-                if (nlba < plba) break;
-                const uint32_t gap = (nlba > plba) ? (nlba - plba - 1U) : 0U;
-                const uint32_t new_span = (nlba - lba0) + 1U;
-                const uint32_t rem = n_ssd - (j + 2U);
-                if (gap > max_gap || new_span > 32U || (stg_cur + new_span + rem) > avail_spec) break;
-                ++j;
-            }
-            const uint32_t span_blks = (e->miss_reqs_tmp[j].lba - lba0) + 1U;
-            for (uint32_t t = i; t <= j; ++t) {
-                const uint32_t off = stg_cur + (e->miss_reqs_tmp[t].lba - lba0);
-                const uint32_t sidx = dram_base + t;
-                smap[e->miss_reqs_tmp[t].logical_idx] = static_cast<int32_t>(sidx);
-                db->spec_miss_src[t] = off; // offset within d_spec_staging_bank
-            }
-            e->spans_tmp.push_back({lba0, stg_cur, span_blks});
-            stg_cur += span_blks;
-            i = j + 1U;
-        }
-        e->stat_spans.fetch_add(e->spans_tmp.size(), std::memory_order_relaxed);
-        const int rc = parallel_uring_read_spans(
-            e, e->spans_tmp.data(), static_cast<uint32_t>(e->spans_tmp.size()), spec_stg_base, 1U, true
-        );
-        if (rc != 0) {
-            fprintf(stderr, "mflash_unified phase1 io_uring read err=%d q_idx=%d n_ssd=%u\n", rc, q_idx, n_ssd);
-        }
-    }
-
-    const auto t_io1 = std::chrono::steady_clock::now();
-
-    // Defer Tier-1 DRAM admission until Phase 2 completes (Anti-Regression Invariant #3)
-    db->spec_miss_count = n_ssd;
-    std::atomic_thread_fence(std::memory_order_release);
-    *reinterpret_cast<volatile uint64_t *>(&db->spec_ready_seq) = spseq;
-
-    if (n_ssd > 0U && e->dram_slots_per_layer > 0U) {
-        e->p1_spans_tmp[q_idx] = e->spans_tmp;
-    }
-    e->phase1_done_for_step[q_idx] = true;
-    e->last_spec_posted_seq[q_idx] = spseq;
-    e->stat_spec_ssd_misses.fetch_add(n_ssd, std::memory_order_relaxed);
-
-    const double lru_us = std::chrono::duration<double, std::micro>(t_lru1 - t0).count();
-    const double io_us = std::chrono::duration<double, std::micro>(t_io1 - t_lru1).count();
-    e->stat_bg_lru_us.store(e->stat_bg_lru_us.load(std::memory_order_relaxed) + lru_us, std::memory_order_relaxed);
-    e->stat_bg_uring_us.store(e->stat_bg_uring_us.load(std::memory_order_relaxed) + io_us, std::memory_order_relaxed);
-}
-
-static void process_phase2(MFlashUnifiedEngine *e, int q_idx, uint64_t pseq) {
+static void process_decode_miss(MFlashUnifiedEngine *e, int q_idx, uint64_t pseq) {
     std::atomic_thread_fence(std::memory_order_acquire);
     UnifiedLayerDoorbell *db = &e->h_doorbells[q_idx];
     uint32_t bs = db->batch_size;
@@ -2557,14 +2900,10 @@ static void process_phase2(MFlashUnifiedEngine *e, int q_idx, uint64_t pseq) {
 
     const auto t_lru0 = std::chrono::steady_clock::now();
 
-    if (!e->phase1_done_for_step[q_idx]) {
-        e->host_pin_seq += 1U;
-        if (e->host_pin_seq == 0U) e->host_pin_seq = 1U;
-        ++e->hbm_step_seq[q_idx];
-        e->dram_policies[q_idx].advance_step();
-        e->cur_write_alloc_slots[q_idx].clear();
-        e->cur_write_alloc_cnt[q_idx] = 0U;
-    }
+    e->host_pin_seq += 1U;
+    if (e->host_pin_seq == 0U) e->host_pin_seq = 1U;
+    e->cur_write_alloc_slots[q_idx].clear();
+    e->cur_write_alloc_cnt[q_idx] = 0U;
     const uint32_t pin_seq = e->host_pin_seq;
 
     // 1. Ingest GPU L2 Touch Bitmap flushed by GPU before ringing Doorbell
@@ -2575,64 +2914,91 @@ static void process_phase2(MFlashUnifiedEngine *e, int q_idx, uint64_t pseq) {
         e->dram_policies[q_idx].ingest_touch_bitmap(h_bits_layer, db->touched_words, pin_seq);
     }
 
-    drain_layer_flushes(e, q_idx, pin_seq, db);
+    if (!e->step_txn_open[q_idx]) {
+        e->step_txn_open[q_idx] = true;
+        e->step_prev_delta_cnt[q_idx] = e->delta_builders[q_idx].pending_count();
+        e->step_hbm_undos[q_idx].clear();
+    }
+    drain_layer_flushes(e, q_idx, pin_seq, db, true, &e->step_hbm_undos[q_idx]);
 
     uint8_t *ac_layer = &e->h_access_cnt[static_cast<size_t>(q_idx) * static_cast<size_t>(e->max_logical_blks)];
     const uint32_t *lba_layer = &e->h_lba_table[static_cast<size_t>(q_idx) * static_cast<size_t>(e->max_logical_blks)];
     int32_t *pt = &e->h_page_table[static_cast<size_t>(q_idx) * static_cast<size_t>(e->max_logical_blks)];
-    const int32_t *smap = e->spec_slot_of_lidx.empty()
-        ? nullptr
-        : &e->spec_slot_of_lidx[static_cast<size_t>(q_idx) * static_cast<size_t>(e->max_logical_blks)];
 
     uint32_t mc = 0U;
     uint32_t stg_cnt = 0U; // in 4 KiB sectors
     uint32_t hbm_hits = 0U;
     uint32_t dram_hits = 0U;
-    uint32_t spec_hits = 0U;
-    uint32_t delta_ssd = 0U;
+    uint32_t ssd_misses = 0U;
     const bool has_dram = (e->dram_slots_per_layer > 0U && e->h_dram_pool != nullptr);
-    const bool is_int4 = (e->payload_fmt == FMT_SYM_INT4_2K);
 
     e->miss_reqs_tmp.clear();
-    e->p1_admit_tmp.clear();
     uint32_t max_flush_ticket_needed = 0U;
     std::vector<uint32_t> cpu_dram_touch_bits(has_dram ? e->touched_words : 0U, 0U);
     bool any_cpu_dram_touch = false;
     const uint32_t layer_dram_base = static_cast<uint32_t>(q_idx) * e->dram_slots_per_layer;
 
-    for (uint32_t b = 0; b < bs; ++b) {
-        const int32_t r_slot = db->req_slots[b];
-        const int32_t slen = db->seq_lens[b];
-        if (r_slot <= 0 || static_cast<uint32_t>(r_slot) >= e->max_bs || slen < 4) {
-            db->valid_blk_counts[b] = 0U;
-            continue;
-        }
-        const int32_t base = e->req_base_blk[r_slot];
-        if (base < 0) {
-            db->valid_blk_counts[b] = 0U;
-            continue;
-        }
-        const int32_t max_hist_blk = (slen - 1) >> 2;
-        const int32_t completed_tail_blk = ((slen & 3) == 0) ? max_hist_blk : -1;
-        uint32_t cnt_b = 0U;
-        const int32_t *b_in = &db->blk_ids[static_cast<size_t>(b) * MFLASH_U_TOPK_BLKS];
-        uint32_t *s_out = &db->resolved_slots[static_cast<size_t>(b) * MFLASH_U_TOPK_BLKS];
+    const uint32_t wa_cnt_cur = e->cur_write_alloc_cnt[q_idx];
+    uint32_t ssd_hbm_alloc_cnt = 0U;
+    CompactLayerCtrl *clc = (e->h_compact != nullptr) ? &e->h_compact[q_idx] : nullptr;
+    const bool use_compact = (clc != nullptr && clc->gpu_compact_eligible != 0U && has_dram &&
+                              clc->overflow == 0U &&
+                              clc->miss_cnt <= static_cast<uint32_t>(MFLASH_U_MAX_MISS_PER_LAYER));
+    uint32_t compact_res_cnt = 0U;
 
-        for (int j = 0; j < MFLASH_U_TOPK_BLKS; ++j) {
-            const int32_t bid = b_in[j];
-            if (bid < 0) continue;
-            if (bid == completed_tail_blk) {
-                ++hbm_hits;
-                s_out[cnt_b++] = MFLASH_U_TAIL_COMPLETED_SLOT;
-                continue;
+    struct CompactDramStage {
+        uint32_t gslot;
+        uint16_t b;
+        uint16_t pos;
+    };
+    std::vector<CompactDramStage> compact_dram_stage;
+
+    if (use_compact) {
+        hbm_hits = clc->hbm_hits;
+        dram_hits = clc->dram_hits;
+        if (e->h_hbm_touched_bits != nullptr && e->hbm_touched_words > 0U) {
+            const uint32_t *h_hbm_bits = e->h_hbm_touched_bits + static_cast<size_t>(q_idx) * static_cast<size_t>(e->hbm_touched_words);
+            const uint32_t layer_hbase = static_cast<uint32_t>(q_idx) * e->hbm_slots_per_layer;
+            for (uint32_t w = 0U; w < e->hbm_touched_words; ++w) {
+                uint32_t word = h_hbm_bits[w];
+                while (word != 0U) {
+                    const unsigned bit = static_cast<unsigned>(__builtin_ctz(word));
+                    word &= (word - 1U);
+                    const uint32_t lslot = (w << 5) + bit;
+                    if (lslot < e->hbm_slots_per_layer) {
+                        HbmSlotMeta &sm = e->hbm_meta[layer_hbase + lslot];
+                        sm.batch_pin_seq = pin_seq;
+                        if (sm.freq < 3U) ++sm.freq;
+                        if (sm.logical_idx >= 0 && static_cast<uint32_t>(sm.logical_idx) < e->max_logical_blks) {
+                            uint8_t &ac = ac_layer[sm.logical_idx];
+                            if (ac < 255U) ++ac;
+                        }
+                    }
+                }
             }
-            if (bid >= max_hist_blk) continue;
-            const int32_t lidx = base + bid;
+        }
+        if (db->touched_dirty_flag != 0U && h_bits_layer != nullptr) {
+            const LayerDramPolicy &pol_ref = e->dram_policies[q_idx];
+            for (uint32_t w = 0U; w < db->touched_words; ++w) {
+                uint32_t word = h_bits_layer[w];
+                while (word != 0U) {
+                    const unsigned bit = static_cast<unsigned>(__builtin_ctz(word));
+                    word &= (word - 1U);
+                    const int32_t dl = pol_ref.slot_owner_lidx((w << 5) + bit);
+                    if (dl >= 0 && static_cast<uint32_t>(dl) < e->max_logical_blks) {
+                        uint8_t &ac = ac_layer[dl];
+                        if (ac < 255U) ++ac;
+                    }
+                }
+            }
+        }
+        const uint32_t cm_cnt = clc->miss_cnt;
+        for (uint32_t k = 0U; k < cm_cnt; ++k) {
+            const CompactMissItem item = clc->misses[k];
+            const int32_t lidx = item.lidx;
             if (lidx < 0 || static_cast<uint32_t>(lidx) >= e->max_logical_blks) continue;
-
             uint8_t &ac = ac_layer[lidx];
             if (ac < 255U) ++ac;
-
             const int32_t pte = pt[lidx];
             if (pte >= 0) {
                 if ((pte & MFLASH_U_PTE_TIER_DRAM_BIT) == 0) {
@@ -2640,11 +3006,11 @@ static void process_phase2(MFlashUnifiedEngine *e, int q_idx, uint64_t pseq) {
                     HbmSlotMeta &sm = e->hbm_meta[static_cast<uint32_t>(pte)];
                     sm.batch_pin_seq = pin_seq;
                     if (sm.freq < 3U) ++sm.freq;
-                    s_out[cnt_b++] = static_cast<uint32_t>(pte);
+                    clc->resolved[compact_res_cnt++] = CompactResolvedSlot{item.b, item.pos, static_cast<uint32_t>(pte)};
                 } else {
                     const uint32_t gslot = static_cast<uint32_t>(pte & MFLASH_U_PTE_SLOT_MASK);
                     ++dram_hits;
-                    s_out[cnt_b++] = MFLASH_U_SRC_TAG_DRAM_BIT | gslot;
+                    compact_dram_stage.push_back(CompactDramStage{gslot, item.b, item.pos});
                     if (has_dram && gslot >= layer_dram_base) {
                         const uint32_t lslot = gslot - layer_dram_base;
                         if (lslot < e->dram_slots_per_layer) {
@@ -2657,30 +3023,71 @@ static void process_phase2(MFlashUnifiedEngine *e, int q_idx, uint64_t pseq) {
                         }
                     }
                 }
-            } else {
-                const int32_t spec_idx = (smap != nullptr && e->sel_mode == SEL_EXACT_TWOPASS) ? smap[lidx] : -1;
-                if (spec_idx >= 0) {
-                    ++spec_hits;
-                    if (has_dram) {
-                        s_out[cnt_b++] = MFLASH_U_SRC_TAG_SPEC_HBM_BIT | static_cast<uint32_t>(spec_idx);
-                        e->p1_admit_tmp.push_back({lidx, static_cast<uint32_t>(spec_idx), ac});
-                    } else if (ac >= 2U) {
-                        const uint8_t init_freq = (ac >= 3U) ? 2U : 1U;
-                        const uint32_t new_slot = (mc < static_cast<uint32_t>(MFLASH_U_MAX_MISS_PER_LAYER))
-                            ? hbm_clock_alloc_slot(e, q_idx, lidx, pin_seq, init_freq, (bid < 16) ? 1U : 0U, true)
-                            : 0xFFFFFFFFU;
-                        if (new_slot != 0xFFFFFFFFU) {
-                            db->miss_dst_slots[mc] = new_slot;
-                            db->miss_src_tags[mc] = MFLASH_U_SRC_TAG_SPEC_HBM_BIT | static_cast<uint32_t>(spec_idx);
-                            ++mc;
-                            s_out[cnt_b++] = new_slot;
-                        } else {
-                            // Fall back directly to d_spec_hbm_bank when all HBM slots are batch-pinned
-                            s_out[cnt_b++] = MFLASH_U_SRC_TAG_SPEC_HBM_BIT | static_cast<uint32_t>(spec_idx);
-                        }
+                continue;
+            }
+            const uint32_t lba = lba_layer[lidx];
+            const uint32_t ft = (lba < e->lba_flush_seq.size()) ? e->lba_flush_seq[lba] : 0U;
+            if (ft > max_flush_ticket_needed) max_flush_ticket_needed = ft;
+            e->miss_reqs_tmp.push_back({lba, 0x80000000U, lidx, item.b, item.pos});
+            ++ssd_misses;
+        }
+    } else {
+        for (uint32_t b = 0; b < bs; ++b) {
+            const int32_t r_slot = db->req_slots[b];
+            const int32_t slen = db->seq_lens[b];
+            if (r_slot <= 0 || static_cast<uint32_t>(r_slot) >= e->max_bs || slen < 4) {
+                db->valid_blk_counts[b] = 0U;
+                continue;
+            }
+            const int32_t base = e->req_base_blk[r_slot];
+            if (base < 0) {
+                db->valid_blk_counts[b] = 0U;
+                continue;
+            }
+            const int32_t max_hist_blk = (slen - 1) >> 2;
+            const int32_t completed_tail_blk = ((slen & 3) == 0) ? max_hist_blk : -1;
+            uint32_t cnt_b = 0U;
+            const int32_t *b_in = &db->blk_ids[static_cast<size_t>(b) * MFLASH_U_TOPK_BLKS];
+            uint32_t *s_out = &db->resolved_slots[static_cast<size_t>(b) * MFLASH_U_TOPK_BLKS];
+
+            for (int j = 0; j < MFLASH_U_TOPK_BLKS; ++j) {
+                const int32_t bid = b_in[j];
+                if (bid < 0) continue;
+                if (bid == completed_tail_blk) {
+                    ++hbm_hits;
+                    s_out[cnt_b++] = MFLASH_U_TAIL_COMPLETED_SLOT;
+                    continue;
+                }
+                if (bid >= max_hist_blk) continue;
+                const int32_t lidx = base + bid;
+                if (lidx < 0 || static_cast<uint32_t>(lidx) >= e->max_logical_blks) continue;
+
+                uint8_t &ac = ac_layer[lidx];
+                if (ac < 255U) ++ac;
+
+                const int32_t pte = pt[lidx];
+                if (pte >= 0) {
+                    if ((pte & MFLASH_U_PTE_TIER_DRAM_BIT) == 0) {
+                        ++hbm_hits;
+                        HbmSlotMeta &sm = e->hbm_meta[static_cast<uint32_t>(pte)];
+                        sm.batch_pin_seq = pin_seq;
+                        if (sm.freq < 3U) ++sm.freq;
+                        s_out[cnt_b++] = static_cast<uint32_t>(pte);
                     } else {
-                        // 2Q scan-resistant Pure-NVMe (ac == 1)
-                        s_out[cnt_b++] = MFLASH_U_SRC_TAG_SPEC_HBM_BIT | static_cast<uint32_t>(spec_idx);
+                        const uint32_t gslot = static_cast<uint32_t>(pte & MFLASH_U_PTE_SLOT_MASK);
+                        ++dram_hits;
+                        s_out[cnt_b++] = MFLASH_U_SRC_TAG_DRAM_BIT | gslot;
+                        if (has_dram && gslot >= layer_dram_base) {
+                            const uint32_t lslot = gslot - layer_dram_base;
+                            if (lslot < e->dram_slots_per_layer) {
+                                const uint32_t w = lslot >> 5;
+                                const uint32_t bit = 1U << (lslot & 31U);
+                                if (db->touched_dirty_flag == 0U || h_bits_layer == nullptr || (h_bits_layer[w] & bit) == 0U) {
+                                    cpu_dram_touch_bits[w] |= bit;
+                                    any_cpu_dram_touch = true;
+                                }
+                            }
+                        }
                     }
                 } else {
                     const uint32_t lba = lba_layer[lidx];
@@ -2688,24 +3095,25 @@ static void process_phase2(MFlashUnifiedEngine *e, int q_idx, uint64_t pseq) {
                     if (ft > max_flush_ticket_needed) max_flush_ticket_needed = ft;
 
                     uint32_t alloc_slot = 0xFFFFFFFFU;
-                    if (!has_dram && ac >= 2U && !is_int4) {
+                    if (!has_dram && ac >= 2U &&
+                        (mc + ssd_hbm_alloc_cnt + wa_cnt_cur) < static_cast<uint32_t>(MFLASH_U_MAX_MISS_PER_LAYER)) {
                         const uint8_t init_freq = (ac >= 3U) ? 2U : 1U;
-                        alloc_slot = hbm_clock_alloc_slot(e, q_idx, lidx, pin_seq, init_freq, (bid < 16) ? 1U : 0U, true);
+                        alloc_slot = hbm_clock_alloc_slot(e, q_idx, lidx, pin_seq, init_freq, (bid < 16) ? 1U : 0U, true, &e->step_hbm_undos[q_idx]);
                     }
                     if (alloc_slot != 0xFFFFFFFFU) {
-                        e->miss_reqs_tmp.push_back({lba, alloc_slot, lidx, 0U});
+                        e->miss_reqs_tmp.push_back({lba, alloc_slot, lidx, 0U, 0U});
                         s_out[cnt_b++] = alloc_slot;
+                        ++ssd_hbm_alloc_cnt;
                     } else {
                         const uint32_t out_idx = b * static_cast<uint32_t>(MFLASH_U_TOPK_BLKS) + cnt_b;
                         s_out[cnt_b++] = 0U;
-                        const uint32_t sub = is_int4 ? (static_cast<uint32_t>(lidx) & 1U) : 0U;
-                        e->miss_reqs_tmp.push_back({lba, 0x80000000U | out_idx, lidx, sub});
+                        e->miss_reqs_tmp.push_back({lba, 0x80000000U | out_idx, lidx, 0U, 0U});
                     }
-                    ++delta_ssd;
+                    ++ssd_misses;
                 }
             }
+            db->valid_blk_counts[b] = cnt_b;
         }
-        db->valid_blk_counts[b] = cnt_b;
     }
 
     if (any_cpu_dram_touch && has_dram) {
@@ -2715,44 +3123,81 @@ static void process_phase2(MFlashUnifiedEngine *e, int q_idx, uint64_t pseq) {
     const auto t_lru1 = std::chrono::steady_clock::now();
     wait_flush_ticket(e, max_flush_ticket_needed);
 
+    auto rollback_p2_on_error = [&]() {
+        rollback_layer_step_tx(e, q_idx);
+        db->timeout_flag = 1U;
+        if (e->h_timeout_flag != nullptr) __atomic_store_n(e->h_timeout_flag, 1U, __ATOMIC_RELEASE);
+        db->miss_count = 0U;
+        db->pt_delta_count = 0U;
+        if (clc != nullptr) {
+            clc->use_compact = 0U;
+            clc->resolved_cnt = 0U;
+        }
+        for (uint32_t b = 0; b < bs; ++b) db->valid_blk_counts[b] = 0U;
+        e->last_posted_seq[q_idx] = pseq;
+        std::atomic_thread_fence(std::memory_order_release);
+        *reinterpret_cast<volatile uint64_t *>(&db->ready_seq) = pseq;
+    };
+
+    if (e->h_timeout_flag != nullptr && __atomic_load_n(e->h_timeout_flag, __ATOMIC_ACQUIRE) != 0U) {
+        rollback_p2_on_error();
+        return;
+    }
+
     const uint32_t wa_cnt = e->cur_write_alloc_cnt[q_idx];
-    if (delta_ssd > 0U) {
+    const uint64_t need_stg = static_cast<uint64_t>(stg_cnt) + static_cast<uint64_t>(wa_cnt) +
+                              static_cast<uint64_t>(ssd_misses) + static_cast<uint64_t>(compact_dram_stage.size());
+    if (need_stg > static_cast<uint64_t>(MFLASH_U_MAX_MISS_PER_LAYER)) {
+        fprintf(stderr, "mflash_unified decode staging overflow q_idx=%d need_stg=%llu > max=%d\n",
+                q_idx, static_cast<unsigned long long>(need_stg), MFLASH_U_MAX_MISS_PER_LAYER);
+        rollback_p2_on_error();
+        return;
+    }
+
+    if (ssd_misses > 0U) {
         std::sort(e->miss_reqs_tmp.begin(), e->miss_reqs_tmp.end(),
                   [](const MissReq &a, const MissReq &b) { return a.lba < b.lba; });
 
-        const uint32_t stg_cap = (static_cast<uint32_t>(MFLASH_U_MAX_MISS_PER_LAYER) > stg_cnt + wa_cnt)
-            ? (static_cast<uint32_t>(MFLASH_U_MAX_MISS_PER_LAYER) - stg_cnt - wa_cnt)
+        const uint32_t stg_cap = (static_cast<uint32_t>(MFLASH_U_MAX_MISS_PER_LAYER) > stg_cnt + wa_cnt + static_cast<uint32_t>(compact_dram_stage.size()))
+            ? (static_cast<uint32_t>(MFLASH_U_MAX_MISS_PER_LAYER) - stg_cnt - wa_cnt - static_cast<uint32_t>(compact_dram_stage.size()))
             : 0U;
         uint32_t stg_cur = 0U;
-        const uint32_t max_gap = (e->max_gap_p2 >= 0) ? static_cast<uint32_t>(e->max_gap_p2) : 1U;
+        const uint32_t gap_limit = (e->max_gap >= 0) ? static_cast<uint32_t>(e->max_gap) : 1U;
         e->spans_tmp.clear();
-        e->miss_offs_tmp.resize(delta_ssd);
+        e->miss_offs_tmp.resize(ssd_misses);
 
         uint32_t i = 0U;
-        while (i < delta_ssd) {
+        while (i < ssd_misses) {
             const uint32_t lba0 = e->miss_reqs_tmp[i].lba;
             uint32_t j = i;
-            while (j + 1U < delta_ssd) {
+            while (j + 1U < ssd_misses) {
                 const uint32_t nlba = e->miss_reqs_tmp[j + 1U].lba;
                 const uint32_t plba = e->miss_reqs_tmp[j].lba;
                 if (nlba < plba) break;
                 const uint32_t gap = (nlba > plba) ? (nlba - plba - 1U) : 0U;
                 const uint32_t new_span = (nlba - lba0) + 1U;
-                const uint32_t rem = delta_ssd - (j + 2U);
-                if (gap > max_gap || new_span > 32U || (stg_cur + new_span + rem) > stg_cap) break;
+                const uint32_t rem = ssd_misses - (j + 2U);
+                if (gap > gap_limit || new_span > 32U || (stg_cur + new_span + rem) > stg_cap) break;
                 ++j;
             }
             const uint32_t span_blks = (e->miss_reqs_tmp[j].lba - lba0) + 1U;
             for (uint32_t t = i; t <= j; ++t) {
                 const uint32_t sec_off = stg_cnt + stg_cur + (e->miss_reqs_tmp[t].lba - lba0);
-                const uint32_t blk_off = is_int4 ? (sec_off * 2U + e->miss_reqs_tmp[t].lba_sub) : sec_off;
                 e->miss_offs_tmp[t] = sec_off;
                 const uint32_t hs = e->miss_reqs_tmp[t].hbm_slot;
                 if (hs & 0x80000000U) {
-                    db->resolved_slots[hs & 0x7FFFFFFFU] = MFLASH_U_SRC_TAG_STAGING_BIT | blk_off;
+                    if (use_compact) {
+                        clc->resolved[compact_res_cnt++] = CompactResolvedSlot{
+                            e->miss_reqs_tmp[t].out_b,
+                            e->miss_reqs_tmp[t].out_pos,
+                            MFLASH_U_SRC_TAG_STAGING_BIT | sec_off
+                        };
+                    } else {
+                        db->resolved_slots[hs & 0x7FFFFFFFU] = MFLASH_U_SRC_TAG_STAGING_BIT | sec_off;
+                    }
                 } else if (mc < static_cast<uint32_t>(MFLASH_U_MAX_MISS_PER_LAYER)) {
                     db->miss_dst_slots[mc] = hs;
-                    db->miss_src_tags[mc] = blk_off;
+                    db->miss_src_tags[mc] = sec_off;
                     ++mc;
                 }
             }
@@ -2765,9 +3210,24 @@ static void process_phase2(MFlashUnifiedEngine *e, int q_idx, uint64_t pseq) {
             e, e->spans_tmp.data(), static_cast<uint32_t>(e->spans_tmp.size()), buf_base, 0U, true
         );
         if (rc != 0) {
-            fprintf(stderr, "mflash_unified phase2 io_uring read err=%d q_idx=%d delta_ssd=%u\n", rc, q_idx, delta_ssd);
+            fprintf(stderr, "mflash_unified decode io_uring read err=%d q_idx=%d ssd_misses=%u\n", rc, q_idx, ssd_misses);
+            rollback_p2_on_error();
+            return;
         }
         stg_cnt += stg_cur;
+    }
+    if (!compact_dram_stage.empty() && e->h_dram_pool != nullptr) {
+        for (const auto &ds : compact_dram_stage) {
+            if (stg_cnt >= static_cast<uint32_t>(MFLASH_U_MAX_MISS_PER_LAYER)) break;
+            memcpy(buf_base + static_cast<size_t>(stg_cnt) * MFLASH_U_SECTOR_BYTES,
+                   e->h_dram_pool + static_cast<size_t>(ds.gslot) * MFLASH_U_FP8_BLOCK_BYTES, MFLASH_U_FP8_BLOCK_BYTES);
+            clc->resolved[compact_res_cnt++] = CompactResolvedSlot{ds.b, ds.pos, MFLASH_U_SRC_TAG_STAGING_BIT | stg_cnt};
+            ++stg_cnt;
+        }
+    }
+    if (clc != nullptr) {
+        clc->resolved_cnt = compact_res_cnt;
+        clc->use_compact = use_compact ? 1U : 0U;
     }
 
     uint8_t *wa_buf = e->cur_write_alloc_buf[q_idx];
@@ -2781,22 +3241,33 @@ static void process_phase2(MFlashUnifiedEngine *e, int q_idx, uint64_t pseq) {
         ++stg_cnt;
     }
 
+    if (e->h_timeout_flag != nullptr && __atomic_load_n(e->h_timeout_flag, __ATOMIC_ACQUIRE) != 0U) {
+        rollback_p2_on_error();
+        return;
+    }
+
     // Flush deduplicated PtDelta entries (from write-alloc HBM slots or prior step)
     e->delta_builders[q_idx].flush_to_doorbell(pt, db);
-    const bool do_post_admit = has_dram && (delta_ssd > 0U || !e->p1_admit_tmp.empty() || !e->p1_spans_tmp[q_idx].empty());
+    const bool do_post_admit = has_dram && (ssd_misses > 0U);
     db->host_pt_dirty = do_post_admit ? 1U : 0U;
 
     const auto t_io1 = std::chrono::steady_clock::now();
 
     db->miss_count = mc;
-    std::atomic_thread_fence(std::memory_order_release);
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    if (e->h_timeout_flag != nullptr && __atomic_load_n(e->h_timeout_flag, __ATOMIC_ACQUIRE) != 0U) {
+        rollback_p2_on_error();
+        return;
+    }
+    e->step_txn_open[q_idx] = false;
+    e->step_hbm_undos[q_idx].clear();
     *reinterpret_cast<volatile uint64_t *>(&db->ready_seq) = pseq;
 
-    // Off-critical-path Tier-1 DRAM admission AFTER waking GPU
+    // Off-critical-path Tier-2 DRAM admission AFTER waking GPU
     if (has_dram) {
         LayerDramPolicy &pol = e->dram_policies[q_idx];
         LayerPtDeltaBuilder &delta = e->delta_builders[q_idx];
-        const uint32_t stride_lba = mflash_u_lba_stride(e->payload_fmt, e->max_logical_blks);
+        const uint32_t stride_lba = mflash_u_lba_stride(e->max_logical_blks);
         const bool contig_ok = (static_cast<uint64_t>(e->num_qsa_layers) * static_cast<uint64_t>(stride_lba) <= e->num_ssd_sectors);
 
         auto admit_dram_block = [&](int32_t lidx, const uint8_t *src_blk, uint8_t init_freq) {
@@ -2804,106 +3275,466 @@ static void process_phase2(MFlashUnifiedEngine *e, int q_idx, uint64_t pseq) {
             if (init_freq == 0U && !pol.has_free_slot()) return;
             const int32_t gslot = pol.alloc_and_insert(lidx, pin_seq, init_freq, pt, &delta);
             if (gslot >= 0) {
-                memcpy(e->h_dram_pool + static_cast<size_t>(gslot) * e->dram_slot_bytes, src_blk, e->dram_slot_bytes);
+                memcpy(e->h_dram_pool + static_cast<size_t>(gslot) * MFLASH_U_FP8_BLOCK_BYTES, src_blk, MFLASH_U_FP8_BLOCK_BYTES);
             }
         };
 
-        for (uint32_t t = 0; t < delta_ssd; ++t) {
+        for (uint32_t t = 0; t < ssd_misses; ++t) {
             const int32_t lidx = e->miss_reqs_tmp[t].logical_idx;
             const uint8_t ac_v = ac_layer[lidx];
             if (pt[lidx] < 0 && (ac_v >= 2U || pol.has_free_slot())) {
                 const uint32_t sec_off = e->miss_offs_tmp[t];
-                const uint8_t *src_ptr = buf_base + static_cast<size_t>(sec_off) * MFLASH_U_SECTOR_BYTES +
-                                         (is_int4 ? static_cast<size_t>(e->miss_reqs_tmp[t].lba_sub) * MFLASH_U_INT4_BLOCK_BYTES : 0ULL);
+                const uint8_t *src_ptr = buf_base + static_cast<size_t>(sec_off) * MFLASH_U_SECTOR_BYTES;
                 const uint8_t freq_v = (ac_v >= 3U) ? 3U : static_cast<uint8_t>(std::max<uint8_t>(1U, ac_v));
                 admit_dram_block(lidx, src_ptr, freq_v);
             }
         }
 
-        if (!e->p1_admit_tmp.empty() && e->h_spec_staging != nullptr) {
-            const uint8_t *spec_stg_base = e->h_spec_staging + static_cast<size_t>(bank) * static_cast<size_t>(e->spec_hbm_slots_per_bank) * MFLASH_U_SECTOR_BYTES;
-            const uint32_t dram_base = db->spec_pad[0];
-            for (const auto &pa : e->p1_admit_tmp) {
-                if (pa.spec_idx >= dram_base) {
-                    const uint32_t ssd_idx = pa.spec_idx - dram_base;
-                    if (ssd_idx < e->spec_hbm_slots_per_bank && pt[pa.lidx] < 0 && (pa.ac >= 2U || pol.has_free_slot())) {
-                        const uint32_t stg_off = db->spec_miss_src[ssd_idx];
-                        if (stg_off < e->spec_hbm_slots_per_bank) {
-                            const uint8_t freq_v = (pa.ac >= 3U) ? 3U : static_cast<uint8_t>(std::max<uint8_t>(1U, pa.ac));
-                            admit_dram_block(pa.lidx, spec_stg_base + static_cast<size_t>(stg_off) * MFLASH_U_SECTOR_BYTES, freq_v);
-                        }
-                    }
-                }
-            }
-        }
-
-        // Phase 2 Q1: Zero-eviction neighbor admission (lidx ^ 1) for INT4 + free-slot span backfill via Contiguous LBA
-        if (contig_ok && is_int4 && delta_ssd > 0U && delta.has_room(2U)) {
+        // Free-slot span backfill via Contiguous LBA
+        if (contig_ok && pol.has_free_slot() && delta.has_room(2U) && ssd_misses > 0U) {
             for (const auto &sp : e->spans_tmp) {
-                if (!delta.has_room(2U)) break;
-                for (uint32_t k = 0; k < sp.n_blks && delta.has_room(2U); ++k) {
-                    const uint32_t lba = sp.lba0 + k;
-                    int32_t out_q = -1, lidx_even = -1;
-                    mflash_u_lba_to_logical_base(FMT_SYM_INT4_2K, e->max_logical_blks, lba, &out_q, &lidx_even);
-                    if (out_q != q_idx || lidx_even < 0) continue;
-                    const uint8_t *sec_ptr = buf_base + static_cast<size_t>(sp.staging_off_blks + k) * MFLASH_U_SECTOR_BYTES;
-                    for (int sub = 0; sub < 2 && delta.has_room(2U); ++sub) {
-                        const int32_t nb = lidx_even + sub;
-                        if (nb >= 0 && static_cast<uint32_t>(nb) < e->max_logical_blks && pt[nb] < 0) {
-                            const int32_t gslot = pol.try_admit_neighbor_zero_evict(nb, pin_seq, pt, &delta);
-                            if (gslot >= 0) {
-                                memcpy(e->h_dram_pool + static_cast<size_t>(gslot) * MFLASH_U_INT4_BLOCK_BYTES,
-                                       sec_ptr + static_cast<size_t>(sub) * MFLASH_U_INT4_BLOCK_BYTES,
-                                       MFLASH_U_INT4_BLOCK_BYTES);
-                            }
-                        }
-                    }
-                }
-            }
-        } else if (contig_ok && !is_int4 && pol.has_free_slot() && delta.has_room(2U)) {
-            if (!e->p1_spans_tmp[q_idx].empty() && e->h_spec_staging != nullptr) {
-                const uint8_t *spec_stg_base = e->h_spec_staging + static_cast<size_t>(bank) * static_cast<size_t>(e->spec_hbm_slots_per_bank) * MFLASH_U_SECTOR_BYTES;
-                for (const auto &sp : e->p1_spans_tmp[q_idx]) {
-                    if (!pol.has_free_slot() || !delta.has_room(2U)) break;
-                    for (uint32_t k = 0; k < sp.n_blks && pol.has_free_slot() && delta.has_room(2U); ++k) {
-                        int32_t out_q = -1, lidx = -1;
-                        mflash_u_lba_to_logical_base(FMT_FP8_4K, e->max_logical_blks, sp.lba0 + k, &out_q, &lidx);
-                        if (out_q == q_idx && lidx >= 0 && static_cast<uint32_t>(lidx) < e->max_logical_blks && pt[lidx] < 0) {
-                            admit_dram_block(lidx, spec_stg_base + static_cast<size_t>(sp.staging_off_blks + k) * MFLASH_U_FP8_BLOCK_BYTES, 1U);
-                        }
-                    }
-                }
-            }
-            if (delta_ssd > 0U && pol.has_free_slot() && delta.has_room(2U)) {
-                for (const auto &sp : e->spans_tmp) {
-                    if (!pol.has_free_slot() || !delta.has_room(2U)) break;
-                    for (uint32_t k = 0; k < sp.n_blks && pol.has_free_slot() && delta.has_room(2U); ++k) {
-                        int32_t out_q = -1, lidx = -1;
-                        mflash_u_lba_to_logical_base(FMT_FP8_4K, e->max_logical_blks, sp.lba0 + k, &out_q, &lidx);
-                        if (out_q == q_idx && lidx >= 0 && static_cast<uint32_t>(lidx) < e->max_logical_blks && pt[lidx] < 0) {
-                            admit_dram_block(lidx, buf_base + static_cast<size_t>(sp.staging_off_blks + k) * MFLASH_U_FP8_BLOCK_BYTES, 1U);
-                        }
+                if (!pol.has_free_slot() || !delta.has_room(2U)) break;
+                for (uint32_t k = 0; k < sp.n_blks && pol.has_free_slot() && delta.has_room(2U); ++k) {
+                    int32_t out_q = -1, lidx = -1;
+                    mflash_u_lba_to_logical_base(e->max_logical_blks, sp.lba0 + k, &out_q, &lidx);
+                    if (out_q == q_idx && lidx >= 0 && static_cast<uint32_t>(lidx) < e->max_logical_blks && pt[lidx] < 0) {
+                        admit_dram_block(lidx, buf_base + static_cast<size_t>(sp.staging_off_blks + k) * MFLASH_U_FP8_BLOCK_BYTES, 1U);
                     }
                 }
             }
         }
     }
 
-    e->p1_spans_tmp[q_idx].clear();
-    e->p1_admit_tmp.clear();
-    clear_spec_map_for_layer(e, q_idx);
-    e->phase1_done_for_step[q_idx] = false;
     e->last_posted_seq[q_idx] = pseq;
 
     e->stat_cpu_hbm_hits.fetch_add(hbm_hits, std::memory_order_relaxed);
     e->stat_cpu_dram_hits.fetch_add(dram_hits, std::memory_order_relaxed);
-    e->stat_cpu_spec_hits.fetch_add(spec_hits, std::memory_order_relaxed);
-    e->stat_delta_ssd_misses.fetch_add(delta_ssd, std::memory_order_relaxed);
+    e->stat_ssd_misses.fetch_add(ssd_misses, std::memory_order_relaxed);
 
     const double lru_us = std::chrono::duration<double, std::micro>(t_lru1 - t_lru0).count();
     const double io_us = std::chrono::duration<double, std::micro>(t_io1 - t_lru1).count();
     e->stat_bg_lru_us.store(e->stat_bg_lru_us.load(std::memory_order_relaxed) + lru_us, std::memory_order_relaxed);
     e->stat_bg_uring_us.store(e->stat_bg_uring_us.load(std::memory_order_relaxed) + io_us, std::memory_order_relaxed);
+}
+
+static void process_verify_phase2(MFlashUnifiedEngine *e, int q_idx, uint64_t vseq) {
+    std::atomic_thread_fence(std::memory_order_acquire);
+    VerifyMissDoorbell *vdb = &e->h_verify_miss_db[q_idx];
+    const auto t0 = std::chrono::steady_clock::now();
+
+    if (vdb->overflow_flag != 0U) {
+        vdb->timeout_flag = 1U;
+        if (e->h_timeout_flag != nullptr) __atomic_store_n(e->h_timeout_flag, 1U, __ATOMIC_RELEASE);
+        std::atomic_thread_fence(std::memory_order_release);
+        *reinterpret_cast<volatile uint64_t *>(&vdb->ready_seq) = vseq;
+        e->last_verify_posted_seq[q_idx] = vseq;
+        return;
+    }
+
+    e->host_pin_seq += 1U;
+    if (e->host_pin_seq == 0U) e->host_pin_seq = 1U;
+    const uint32_t pin_seq = e->host_pin_seq;
+
+    drain_layer_flushes(e, q_idx, pin_seq, &e->h_doorbells[q_idx], false);
+
+    uint8_t *ac_layer = &e->h_access_cnt[static_cast<size_t>(q_idx) * static_cast<size_t>(e->max_logical_blks)];
+    const uint32_t *lba_layer = &e->h_lba_table[static_cast<size_t>(q_idx) * static_cast<size_t>(e->max_logical_blks)];
+    const int32_t *pt = &e->h_page_table[static_cast<size_t>(q_idx) * static_cast<size_t>(e->max_logical_blks)];
+
+    uint32_t mc = vdb->miss_cnt;
+    if (mc > static_cast<uint32_t>(MFLASH_U_MAX_MISS_PER_LAYER)) mc = static_cast<uint32_t>(MFLASH_U_MAX_MISS_PER_LAYER);
+
+    e->miss_reqs_tmp.clear();
+    uint32_t max_flush_ticket_needed = 0U;
+    uint32_t hbm_hits = 0U;
+    uint32_t dram_hits = 0U;
+
+    for (uint32_t m = 0U; m < mc; ++m) {
+        const int32_t lidx = vdb->miss_lidx[m];
+        if (lidx < 0 || static_cast<uint32_t>(lidx) >= e->max_logical_blks) {
+            vdb->miss_resolved[m] = 0U;
+            continue;
+        }
+        uint8_t &ac = ac_layer[lidx];
+        if (ac < 255U) ++ac;
+
+        const int32_t pte = pt[lidx];
+        if (pte >= 0) {
+            if ((pte & MFLASH_U_PTE_TIER_DRAM_BIT) == 0) {
+                ++hbm_hits;
+                const uint32_t hslot = static_cast<uint32_t>(pte);
+                if (hslot < e->hbm_slots_total) {
+                    e->hbm_meta[hslot].batch_pin_seq = pin_seq;
+                    if (e->hbm_meta[hslot].freq < 3U) ++e->hbm_meta[hslot].freq;
+                }
+                vdb->miss_resolved[m] = hslot;
+            } else {
+                ++dram_hits;
+                const uint32_t gslot = static_cast<uint32_t>(pte & MFLASH_U_PTE_SLOT_MASK);
+                vdb->miss_resolved[m] = MFLASH_U_SRC_TAG_DRAM_BIT | gslot;
+            }
+        } else {
+            const uint32_t lba = lba_layer[lidx];
+            if (lba == 0xFFFFFFFFU) {
+                fprintf(stderr, "mflash_unified verify unmapped lidx=%d q_idx=%d\n", lidx, q_idx);
+                vdb->timeout_flag = 1U;
+                if (e->h_timeout_flag != nullptr) __atomic_store_n(e->h_timeout_flag, 1U, __ATOMIC_RELEASE);
+                std::atomic_thread_fence(std::memory_order_release);
+                *reinterpret_cast<volatile uint64_t *>(&vdb->ready_seq) = vseq;
+                e->last_verify_posted_seq[q_idx] = vseq;
+                return;
+            }
+            const uint32_t ft = (lba < e->lba_flush_seq.size()) ? e->lba_flush_seq[lba] : 0U;
+            if (ft > max_flush_ticket_needed) max_flush_ticket_needed = ft;
+            e->miss_reqs_tmp.push_back({lba, m, lidx, 0U, 0U});
+        }
+    }
+
+    const auto t_lru1 = std::chrono::steady_clock::now();
+    wait_flush_ticket(e, max_flush_ticket_needed);
+
+    const uint32_t ssd_cnt = static_cast<uint32_t>(e->miss_reqs_tmp.size());
+    if (ssd_cnt > 0U) {
+        const int bank = q_idx & 1;
+        uint8_t *buf_base = e->h_staging + static_cast<size_t>(bank) * static_cast<size_t>(MFLASH_U_MAX_MISS_PER_LAYER) * MFLASH_U_SECTOR_BYTES;
+        std::sort(e->miss_reqs_tmp.begin(), e->miss_reqs_tmp.end(),
+                  [](const MissReq &a, const MissReq &b) { return a.lba < b.lba; });
+
+        const uint32_t stg_cap = static_cast<uint32_t>(MFLASH_U_MAX_MISS_PER_LAYER);
+        const uint32_t gap_limit = (e->max_gap >= 0) ? static_cast<uint32_t>(e->max_gap) : 1U;
+        uint32_t stg_cur = 0U;
+        e->spans_tmp.clear();
+
+        uint32_t i = 0U;
+        while (i < ssd_cnt) {
+            const uint32_t lba0 = e->miss_reqs_tmp[i].lba;
+            uint32_t j = i;
+            while (j + 1U < ssd_cnt) {
+                const uint32_t nlba = e->miss_reqs_tmp[j + 1U].lba;
+                const uint32_t plba = e->miss_reqs_tmp[j].lba;
+                if (nlba < plba) break;
+                const uint32_t gap = (nlba > plba) ? (nlba - plba - 1U) : 0U;
+                const uint32_t new_span = (nlba - lba0) + 1U;
+                const uint32_t rem = ssd_cnt - (j + 2U);
+                if (gap > gap_limit || new_span > 32U || (stg_cur + new_span + rem) > stg_cap) break;
+                ++j;
+            }
+            const uint32_t span_blks = (e->miss_reqs_tmp[j].lba - lba0) + 1U;
+            if ((stg_cur + span_blks) > stg_cap) {
+                vdb->overflow_flag = 1U;
+                vdb->timeout_flag = 1U;
+                if (e->h_timeout_flag != nullptr) __atomic_store_n(e->h_timeout_flag, 1U, __ATOMIC_RELEASE);
+                std::atomic_thread_fence(std::memory_order_release);
+                *reinterpret_cast<volatile uint64_t *>(&vdb->ready_seq) = vseq;
+                e->last_verify_posted_seq[q_idx] = vseq;
+                return;
+            }
+            for (uint32_t t = i; t <= j; ++t) {
+                const uint32_t sec_off = stg_cur + (e->miss_reqs_tmp[t].lba - lba0);
+                const uint32_t m_idx = e->miss_reqs_tmp[t].hbm_slot;
+                vdb->miss_resolved[m_idx] = MFLASH_U_SRC_TAG_STAGING_BIT | sec_off;
+            }
+            e->spans_tmp.push_back({lba0, stg_cur, span_blks});
+            stg_cur += span_blks;
+            i = j + 1U;
+        }
+        e->stat_spans.fetch_add(e->spans_tmp.size(), std::memory_order_relaxed);
+        const int rc = parallel_uring_read_spans(
+            e, e->spans_tmp.data(), static_cast<uint32_t>(e->spans_tmp.size()), buf_base, 0U, true
+        );
+        if (rc != 0) {
+            fprintf(stderr, "mflash_unified verify io_uring err=%d q_idx=%d ssd_cnt=%u\n", rc, q_idx, ssd_cnt);
+            vdb->timeout_flag = 1U;
+            if (e->h_timeout_flag != nullptr) __atomic_store_n(e->h_timeout_flag, 1U, __ATOMIC_RELEASE);
+        }
+    }
+
+    const auto t_io1 = std::chrono::steady_clock::now();
+    std::atomic_thread_fence(std::memory_order_release);
+    *reinterpret_cast<volatile uint64_t *>(&vdb->ready_seq) = vseq;
+    e->last_verify_posted_seq[q_idx] = vseq;
+
+    e->stat_cpu_hbm_hits.fetch_add(hbm_hits, std::memory_order_relaxed);
+    e->stat_cpu_dram_hits.fetch_add(dram_hits, std::memory_order_relaxed);
+    e->stat_ssd_misses.fetch_add(ssd_cnt, std::memory_order_relaxed);
+    const double lru_us = std::chrono::duration<double, std::micro>(t_lru1 - t0).count();
+    const double io_us = std::chrono::duration<double, std::micro>(t_io1 - t_lru1).count();
+    e->stat_bg_lru_us.store(e->stat_bg_lru_us.load(std::memory_order_relaxed) + lru_us, std::memory_order_relaxed);
+    e->stat_bg_uring_us.store(e->stat_bg_uring_us.load(std::memory_order_relaxed) + io_us, std::memory_order_relaxed);
+}
+
+static void handle_ngram_reg(MFlashUnifiedEngine *e) {
+    struct iovec iovs[2]{};
+    unsigned nr_iovs = 0U;
+    const size_t st_bytes = static_cast<size_t>(MFLASH_U_STAGING_BANKS) * MFLASH_U_MAX_MISS_PER_LAYER * MFLASH_U_SECTOR_BYTES;
+    if (e->h_staging != nullptr) {
+        iovs[nr_iovs++] = {e->h_staging, st_bytes};
+    }
+    e->ngram.buf_idx = static_cast<uint16_t>(nr_iovs);
+    if (e->ngram.h_staging != nullptr) {
+        iovs[nr_iovs++] = {e->ngram.h_staging, static_cast<size_t>(MFLASH_U_NGRAM_STAGING_BYTES)};
+    }
+
+    int fds[2]{};
+    int nr_fds = 0;
+    if (e->ssd_fd >= 0) fds[nr_fds++] = e->ssd_fd;
+    if (e->ngram.fd >= 0) fds[nr_fds++] = e->ngram.fd;
+
+    int rc = 0;
+    for (uint32_t i = 0U; i < e->io_workers; ++i) {
+        const int rci = e->rings[i].reregister(iovs, nr_iovs, fds, nr_fds);
+        if (rci != 0 && rc == 0) rc = rci;
+    }
+    e->ngram.reg_rc.store(rc, std::memory_order_release);
+    e->ngram.reg_req.store(false, std::memory_order_release);
+    e->ngram.reg_ack.store(true, std::memory_order_release);
+}
+
+static void process_ngram_decode(MFlashUnifiedEngine *e, uint64_t seq) {
+    std::atomic_thread_fence(std::memory_order_acquire);
+    const auto t0 = std::chrono::steady_clock::now();
+    NgramDoorbell *db = e->ngram.h_db;
+    e->ngram.cache.advance_step();
+
+    const uint32_t n_rows = std::min<uint32_t>(static_cast<uint32_t>(db->n_rows), MFLASH_U_NGRAM_MAX_DECODE_ROWS);
+    uint64_t hits = 0ULL;
+    for (uint32_t i = 0U; i < n_rows; ++i) {
+        const uint32_t sl = db->hit_slots[i];
+        if (sl != 0xFFFFFFFFU) {
+            e->ngram.cache.pin_slot_if_valid(sl);
+            ++hits;
+        }
+    }
+
+    const uint32_t mc = std::min<uint32_t>(static_cast<uint32_t>(db->miss_count), MFLASH_U_NGRAM_MAX_DECODE_ROWS);
+    e->ngram.pf_miss_tmp.clear();
+    e->ngram.pf_secs_tmp.clear();
+    e->ngram.spans_tmp.clear();
+    uint64_t evicts = 0ULL;
+
+    for (uint32_t m = 0U; m < mc; ++m) {
+        const int64_t srid = db->miss_row_ids[m];
+        if (srid < 0 || static_cast<uint64_t>(srid) >= e->ngram.num_rows) {
+            memset(db->miss_fp8_out + static_cast<size_t>(m) * MFLASH_U_NGRAM_ROW_BYTES, 0, MFLASH_U_NGRAM_ROW_BYTES);
+            continue;
+        }
+        e->ngram.pf_miss_tmp.push_back({static_cast<uint64_t>(srid), m});
+    }
+
+    if (!e->ngram.pf_miss_tmp.empty()) {
+        std::sort(e->ngram.pf_miss_tmp.begin(), e->ngram.pf_miss_tmp.end(),
+                  [](const std::pair<uint64_t, uint32_t> &a, const std::pair<uint64_t, uint32_t> &b) {
+                      return a.first < b.first;
+                  });
+        for (const auto &pr : e->ngram.pf_miss_tmp) {
+            const uint64_t sec = pr.first >> 5;
+            if (e->ngram.pf_secs_tmp.empty() || e->ngram.pf_secs_tmp.back() != sec) {
+                e->ngram.pf_secs_tmp.push_back(sec);
+            }
+        }
+        const uint32_t n_secs = static_cast<uint32_t>(e->ngram.pf_secs_tmp.size());
+        constexpr uint32_t kMaxWaveSectors = MFLASH_U_NGRAM_STAGING_BYTES / MFLASH_U_SECTOR_BYTES;
+        uint32_t sec_base = 0U;
+        size_t miss_cursor = 0ULL;
+        uint64_t total_spans = 0ULL;
+
+        while (sec_base < n_secs) {
+            const uint32_t wave_secs = std::min<uint32_t>(kMaxWaveSectors, n_secs - sec_base);
+            const uint32_t wave_end = sec_base + wave_secs;
+            e->ngram.spans_tmp.clear();
+            uint32_t i = sec_base;
+            while (i < wave_end) {
+                const uint64_t lba0 = e->ngram.pf_secs_tmp[i];
+                uint32_t j = i;
+                while (j + 1U < wave_end &&
+                       e->ngram.pf_secs_tmp[j + 1U] == e->ngram.pf_secs_tmp[j] + 1ULL &&
+                       (j + 1U - i) < 32U) {
+                    ++j;
+                }
+                e->ngram.spans_tmp.push_back({static_cast<uint32_t>(lba0), i - sec_base, (j - i) + 1U});
+                i = j + 1U;
+            }
+            total_spans += e->ngram.spans_tmp.size();
+
+            const int rc = parallel_uring_read_spans(
+                e, e->ngram.spans_tmp.data(), static_cast<uint32_t>(e->ngram.spans_tmp.size()),
+                e->ngram.h_staging, e->ngram.buf_idx, true, e->ngram.fd
+            );
+            if (rc != 0) {
+                fprintf(stderr, "mflash_unified ngram decode io_uring err=%d mc=%u wave=%u\n", rc, mc, sec_base);
+                db->timeout_flag = 1U;
+                db->tag_delta_count = 0U;
+                std::atomic_thread_fence(std::memory_order_release);
+                *reinterpret_cast<volatile uint64_t *>(&db->ready_seq) = seq;
+                e->ngram.last_posted_seq = seq;
+                return;
+            }
+
+            const uint64_t last_wave_sec = e->ngram.pf_secs_tmp[wave_end - 1U];
+            uint32_t local_sec_cursor = 0U;
+            while (miss_cursor < e->ngram.pf_miss_tmp.size()) {
+                const uint64_t rid = e->ngram.pf_miss_tmp[miss_cursor].first;
+                const uint64_t sec = rid >> 5;
+                if (sec > last_wave_sec) break;
+                const uint32_t m = e->ngram.pf_miss_tmp[miss_cursor].second;
+                while (local_sec_cursor < wave_secs && e->ngram.pf_secs_tmp[sec_base + local_sec_cursor] < sec) {
+                    ++local_sec_cursor;
+                }
+                const uint8_t *row_ptr = e->ngram.h_staging +
+                    static_cast<size_t>(local_sec_cursor) * MFLASH_U_SECTOR_BYTES +
+                    static_cast<size_t>(rid & 31ULL) * MFLASH_U_NGRAM_ROW_BYTES;
+                memcpy(db->miss_fp8_out + static_cast<size_t>(m) * MFLASH_U_NGRAM_ROW_BYTES, row_ptr, MFLASH_U_NGRAM_ROW_BYTES);
+                bool inserted = false, evicted = false;
+                const int32_t ins_slot = e->ngram.cache.insert_or_pin(rid, &inserted, &evicted);
+                if (ins_slot >= 0 && inserted) {
+                    memcpy(e->ngram.h_cache + static_cast<size_t>(ins_slot) * MFLASH_U_NGRAM_ROW_BYTES,
+                           row_ptr, MFLASH_U_NGRAM_ROW_BYTES);
+                    if (evicted) ++evicts;
+                }
+                ++miss_cursor;
+            }
+            sec_base = wave_end;
+        }
+        e->ngram.stat_unique_sectors.fetch_add(n_secs, std::memory_order_relaxed);
+        e->ngram.stat_io_spans.fetch_add(total_spans, std::memory_order_relaxed);
+    }
+
+    db->tag_delta_count = e->ngram.cache.flush_deltas(db->tag_deltas, MFLASH_U_NGRAM_MAX_DECODE_ROWS);
+    std::atomic_thread_fence(std::memory_order_release);
+    *reinterpret_cast<volatile uint64_t *>(&db->ready_seq) = seq;
+    e->ngram.last_posted_seq = seq;
+
+    const auto t1 = std::chrono::steady_clock::now();
+    const double io_us = std::chrono::duration<double, std::micro>(t1 - t0).count();
+    e->ngram.stat_cpu_hits.fetch_add(hits, std::memory_order_relaxed);
+    e->ngram.stat_cpu_misses.fetch_add(mc, std::memory_order_relaxed);
+    e->ngram.stat_evictions.fetch_add(evicts, std::memory_order_relaxed);
+    e->ngram.stat_io_wait_us.store(e->ngram.stat_io_wait_us.load(std::memory_order_relaxed) + io_us, std::memory_order_relaxed);
+}
+
+static void process_ngram_prefill(MFlashUnifiedEngine *e) {
+    std::atomic_thread_fence(std::memory_order_acquire);
+    const auto t0 = std::chrono::steady_clock::now();
+    const uint32_t n_rows = e->ngram.prefill_n_rows;
+    e->ngram.cache.advance_step();
+
+    uint64_t hits = 0ULL, misses = 0ULL, uniq_secs = 0ULL, spans_cnt = 0ULL, evicts = 0ULL;
+    e->ngram.pf_miss_tmp.clear();
+    e->ngram.pf_secs_tmp.clear();
+
+    for (uint32_t i = 0U; i < n_rows; ++i) {
+        const int64_t srid = e->ngram.h_pf_ids[i];
+        if (srid < 0 || static_cast<uint64_t>(srid) >= e->ngram.num_rows) {
+            memset(e->ngram.h_pf_fp8 + static_cast<size_t>(i) * MFLASH_U_NGRAM_ROW_BYTES, 0, MFLASH_U_NGRAM_ROW_BYTES);
+            continue;
+        }
+        const uint64_t rid = static_cast<uint64_t>(srid);
+        const int32_t slot = e->ngram.cache.lookup_and_pin(rid);
+        if (slot >= 0) {
+            memcpy(e->ngram.h_pf_fp8 + static_cast<size_t>(i) * MFLASH_U_NGRAM_ROW_BYTES,
+                   e->ngram.h_cache + static_cast<size_t>(slot) * MFLASH_U_NGRAM_ROW_BYTES,
+                   MFLASH_U_NGRAM_ROW_BYTES);
+            ++hits;
+        } else {
+            e->ngram.pf_miss_tmp.push_back({rid, i});
+            ++misses;
+        }
+    }
+
+    int rc = 0;
+    if (!e->ngram.pf_miss_tmp.empty()) {
+        std::sort(e->ngram.pf_miss_tmp.begin(), e->ngram.pf_miss_tmp.end(),
+                  [](const std::pair<uint64_t, uint32_t> &a, const std::pair<uint64_t, uint32_t> &b) {
+                      return a.first < b.first;
+                  });
+        for (const auto &pr : e->ngram.pf_miss_tmp) {
+            const uint64_t sec = pr.first >> 5;
+            if (e->ngram.pf_secs_tmp.empty() || e->ngram.pf_secs_tmp.back() != sec) {
+                e->ngram.pf_secs_tmp.push_back(sec);
+            }
+        }
+        uniq_secs = e->ngram.pf_secs_tmp.size();
+        constexpr size_t kMaxWaveSectors = MFLASH_U_NGRAM_STAGING_BYTES / MFLASH_U_SECTOR_BYTES; // 2048
+        size_t w0 = 0ULL;
+        size_t m_pos = 0ULL;
+        const size_t total_misses = e->ngram.pf_miss_tmp.size();
+
+        while (w0 < e->ngram.pf_secs_tmp.size()) {
+            const uint32_t w_cnt = static_cast<uint32_t>(std::min(kMaxWaveSectors, e->ngram.pf_secs_tmp.size() - w0));
+            e->ngram.spans_tmp.clear();
+            uint32_t i = 0U;
+            while (i < w_cnt) {
+                const uint64_t lba0 = e->ngram.pf_secs_tmp[w0 + i];
+                uint32_t j = i;
+                while (j + 1U < w_cnt &&
+                       e->ngram.pf_secs_tmp[w0 + j + 1U] == e->ngram.pf_secs_tmp[w0 + j] + 1ULL &&
+                       (j + 1U - i) < 32U) {
+                    ++j;
+                }
+                e->ngram.spans_tmp.push_back({static_cast<uint32_t>(lba0), i, (j - i) + 1U});
+                i = j + 1U;
+            }
+            const int wrc = parallel_uring_read_spans(
+                e, e->ngram.spans_tmp.data(), static_cast<uint32_t>(e->ngram.spans_tmp.size()),
+                e->ngram.h_staging, e->ngram.buf_idx, true, e->ngram.fd
+            );
+            if (wrc != 0) {
+                fprintf(stderr, "mflash_unified ngram prefill io_uring err=%d\n", wrc);
+                rc = wrc;
+                break;
+            }
+            spans_cnt += e->ngram.spans_tmp.size();
+
+            const uint64_t max_wave_sec = e->ngram.pf_secs_tmp[w0 + w_cnt - 1U];
+            size_t sec_cursor = w0;
+            while (m_pos < total_misses) {
+                const uint64_t rid = e->ngram.pf_miss_tmp[m_pos].first;
+                const uint64_t sec = rid >> 5;
+                if (sec > max_wave_sec) break;
+                while (sec_cursor < w0 + w_cnt && e->ngram.pf_secs_tmp[sec_cursor] < sec) {
+                    ++sec_cursor;
+                }
+                const size_t local_sec = sec_cursor - w0;
+                const uint8_t *row_ptr = e->ngram.h_staging +
+                    local_sec * MFLASH_U_SECTOR_BYTES +
+                    static_cast<size_t>(rid & 31ULL) * MFLASH_U_NGRAM_ROW_BYTES;
+                const uint32_t out_i = e->ngram.pf_miss_tmp[m_pos].second;
+                memcpy(e->ngram.h_pf_fp8 + static_cast<size_t>(out_i) * MFLASH_U_NGRAM_ROW_BYTES,
+                       row_ptr, MFLASH_U_NGRAM_ROW_BYTES);
+                bool inserted = false, evicted = false;
+                const int32_t ins_slot = e->ngram.cache.insert_or_pin(rid, &inserted, &evicted);
+                if (ins_slot >= 0 && inserted) {
+                    memcpy(e->ngram.h_cache + static_cast<size_t>(ins_slot) * MFLASH_U_NGRAM_ROW_BYTES,
+                           row_ptr, MFLASH_U_NGRAM_ROW_BYTES);
+                    if (evicted) ++evicts;
+                }
+                ++m_pos;
+            }
+            w0 += w_cnt;
+        }
+    }
+
+    const uint32_t nd = e->ngram.cache.flush_deltas(e->ngram.deltas_tmp);
+    const uint32_t copy_nd = static_cast<uint32_t>(std::min<size_t>(nd, e->ngram.pf_delta_cap));
+    if (copy_nd > 0U && e->ngram.h_pf_deltas != nullptr) {
+        memcpy(e->ngram.h_pf_deltas, e->ngram.deltas_tmp.data(), static_cast<size_t>(copy_nd) * sizeof(NgramTagDelta));
+    }
+    e->ngram.prefill_n_deltas = copy_nd;
+    e->ngram.prefill_rc = rc;
+
+    const auto t1 = std::chrono::steady_clock::now();
+    const double io_us = std::chrono::duration<double, std::micro>(t1 - t0).count();
+    e->ngram.stat_cpu_hits.fetch_add(hits, std::memory_order_relaxed);
+    e->ngram.stat_cpu_misses.fetch_add(misses, std::memory_order_relaxed);
+    e->ngram.stat_unique_sectors.fetch_add(uniq_secs, std::memory_order_relaxed);
+    e->ngram.stat_io_spans.fetch_add(spans_cnt, std::memory_order_relaxed);
+    e->ngram.stat_evictions.fetch_add(evicts, std::memory_order_relaxed);
+    e->ngram.stat_prefill_gathers.fetch_add(1ULL, std::memory_order_relaxed);
+    e->ngram.stat_io_wait_us.store(e->ngram.stat_io_wait_us.load(std::memory_order_relaxed) + io_us, std::memory_order_relaxed);
+
+    std::atomic_thread_fence(std::memory_order_release);
+    e->ngram.prefill_req.store(false, std::memory_order_release);
+    e->ngram.prefill_ack.store(true, std::memory_order_release);
 }
 
 static void *poller_loop(void *arg) {
@@ -2915,22 +3746,21 @@ static void *poller_loop(void *arg) {
             std::fill(e->h_lba_table.begin(), e->h_lba_table.end(), 0xFFFFFFFFU);
             std::fill(e->h_access_cnt.begin(), e->h_access_cnt.end(), 0U);
             std::fill(e->h_prefill_hotness.begin(), e->h_prefill_hotness.end(), 0U);
-            if (!e->spec_slot_of_lidx.empty()) std::fill(e->spec_slot_of_lidx.begin(), e->spec_slot_of_lidx.end(), -1);
             e->flush_target_seq.store(0U, std::memory_order_relaxed);
             e->flush_force_drain.store(false, std::memory_order_relaxed);
             for (auto &m : e->hbm_meta) m = HbmSlotMeta{};
-            e->sector_pairer.reset();
             for (uint32_t q = 0; q < e->num_qsa_layers; ++q) {
                 e->dram_policies[q].reset();
                 e->delta_builders[q].reset();
-                e->cur_spec_lidxs[q].clear();
-                e->p1_spans_tmp[q].clear();
                 e->hbm_free_cursor[q] = 0U;
                 e->hbm_clock_hand[q] = 0U;
-                e->hbm_step_seq[q] = 0ULL;
+                e->hbm_decode_pool_start[q] = 0U;
+                e->hbm_decode_pool_cnt[q] = 0U;
                 e->last_posted_seq[q] = 0ULL;
-                e->last_spec_posted_seq[q] = 0ULL;
-                e->phase1_done_for_step[q] = false;
+                e->step_txn_open[q] = false;
+                e->step_prev_delta_cnt[q] = 0U;
+                e->step_hbm_undos[q].clear();
+                e->host_decode_free_synced[q] = 0U;
                 e->cur_write_alloc_cnt[q] = 0U;
                 e->cur_write_alloc_slots[q].clear();
                 e->h_doorbells[q].posted_seq = 0ULL;
@@ -2938,16 +3768,45 @@ static void *poller_loop(void *arg) {
                 e->h_doorbells[q].host_pt_dirty = 0U;
                 e->h_doorbells[q].touched_dirty_flag = 0U;
                 e->h_doorbells[q].pt_delta_count = 0U;
-                e->h_doorbells[q].spec_posted_seq = 0ULL;
-                e->h_doorbells[q].spec_ready_seq = 0ULL;
                 e->h_doorbells[q].timeout_flag = 0U;
+                if (e->h_compact != nullptr) {
+                    e->h_compact[q].miss_cnt = 0U;
+                    e->h_compact[q].overflow = 0U;
+                    e->h_compact[q].gpu_compact_eligible = 0U;
+                    e->h_compact[q].use_compact = 0U;
+                    e->h_compact[q].resolved_cnt = 0U;
+                }
                 for (uint32_t b = 0; b < e->max_bs; ++b) {
                     e->last_flush_seq[q][b] = 0ULL;
                     e->h_doorbells[q].slot_flush_seq[b] = 0ULL;
                 }
+                e->last_verify_posted_seq[q] = 0ULL;
+                e->last_verify_flush_seq[q] = 0ULL;
+                if (e->h_verify_miss_db != nullptr) {
+                    e->h_verify_miss_db[q].posted_seq = 0ULL;
+                    e->h_verify_miss_db[q].ready_seq = 0ULL;
+                    e->h_verify_miss_db[q].miss_cnt = 0U;
+                    e->h_verify_miss_db[q].overflow_flag = 0U;
+                    e->h_verify_miss_db[q].timeout_flag = 0U;
+                }
+                if (e->h_verify_flush_rings != nullptr) {
+                    e->h_verify_flush_rings[q].flush_head = 0ULL;
+                    for (uint32_t vi = 0U; vi < MFLASH_U_VERIFY_FLUSH_CAP; ++vi) {
+                        e->h_verify_flush_rings[q].entries[vi].seq = 0ULL;
+                    }
+                }
             }
             if (e->h_dram_touched_bits && e->touched_words > 0U) {
                 memset(e->h_dram_touched_bits, 0, static_cast<size_t>(e->num_qsa_layers) * e->touched_words * sizeof(uint32_t));
+            }
+            if (e->h_hbm_touched_bits && e->hbm_touched_words > 0U) {
+                memset(e->h_hbm_touched_bits, 0, static_cast<size_t>(e->num_qsa_layers) * e->hbm_touched_words * sizeof(uint32_t));
+            }
+            if (e->h_decode_free_head) {
+                memset(e->h_decode_free_head, 0, static_cast<size_t>(e->num_qsa_layers) * sizeof(uint32_t));
+            }
+            if (e->h_decode_allocs) {
+                memset(e->h_decode_allocs, 0xFF, static_cast<size_t>(e->num_qsa_layers) * MFLASH_U_MAX_DECODE_FREE * sizeof(PtDelta));
             }
             e->ssd_cursor = 0ULL;
             e->next_logical_cursor = 0;
@@ -2969,20 +3828,43 @@ static void *poller_loop(void *arg) {
             e->drain_mb_ack.store(true, std::memory_order_release);
             continue;
         }
+        if (e->ngram.reg_req.load(std::memory_order_acquire)) {
+            handle_ngram_reg(e);
+            continue;
+        }
+        if (e->ngram.prefill_req.load(std::memory_order_acquire)) {
+            process_ngram_prefill(e);
+            continue;
+        }
         bool did_work = false;
-        for (uint32_t q = 0; q < e->num_qsa_layers; ++q) {
-            const uint64_t spseq = *reinterpret_cast<const volatile uint64_t *>(&e->h_doorbells[q].spec_posted_seq);
-            if (spseq > e->last_spec_posted_seq[q]) {
-                process_phase1(e, static_cast<int>(q), spseq);
-                did_work = true;
-            }
-            const uint64_t pseq = *reinterpret_cast<const volatile uint64_t *>(&e->h_doorbells[q].posted_seq);
-            if (pseq > e->last_posted_seq[q]) {
-                process_phase2(e, static_cast<int>(q), pseq);
+        if (e->ngram.attached.load(std::memory_order_acquire) && e->ngram.h_db != nullptr) {
+            const uint64_t nseq = *reinterpret_cast<const volatile uint64_t *>(&e->ngram.h_db->posted_seq);
+            if (nseq > e->ngram.last_posted_seq) {
+                process_ngram_decode(e, nseq);
                 did_work = true;
             }
         }
+        for (uint32_t q = 0; q < e->num_qsa_layers; ++q) {
+            const uint64_t pseq = *reinterpret_cast<const volatile uint64_t *>(&e->h_doorbells[q].posted_seq);
+            if (pseq > e->last_posted_seq[q]) {
+                process_decode_miss(e, static_cast<int>(q), pseq);
+                did_work = true;
+            }
+            if (e->verify_initialized.load(std::memory_order_acquire) && e->h_verify_miss_db != nullptr) {
+                const uint64_t vpseq = *reinterpret_cast<const volatile uint64_t *>(&e->h_verify_miss_db[q].posted_seq);
+                if (vpseq > e->last_verify_posted_seq[q]) {
+                    process_verify_phase2(e, static_cast<int>(q), vpseq);
+                    did_work = true;
+                }
+            }
+        }
         if (!did_work) {
+            const bool has_ngram_pending =
+                e->ngram.reg_req.load(std::memory_order_acquire) ||
+                e->ngram.prefill_req.load(std::memory_order_acquire);
+            if (has_ngram_pending) {
+                continue;
+            }
             if (e->poller_idle.load(std::memory_order_acquire) && !e->reset_req.load(std::memory_order_acquire)) {
                 usleep(2000);
             } else if (!e->io_workers_awake.load(std::memory_order_acquire) && !e->reset_req.load(std::memory_order_acquire)) {
@@ -3032,18 +3914,9 @@ void *mflash_u_create(const UnifiedConfig *cfg, uint64_t d_hbm_pool_ptr, uint64_
         fprintf(stderr, "mflash_u_create: invalid cfg or abi_version\n");
         return nullptr;
     }
-    if (cfg->payload_fmt != FMT_FP8_4K && cfg->payload_fmt != FMT_SYM_INT4_2K) {
-        fprintf(stderr, "mflash_u_create: invalid payload_fmt=%d\n", cfg->payload_fmt);
-        return nullptr;
-    }
 
     MFlashUnifiedEngine *e = new MFlashUnifiedEngine();
     e->cfg = *cfg;
-    e->payload_fmt = static_cast<PayloadFmt>(cfg->payload_fmt);
-    e->profile = static_cast<UnifiedProfile>(cfg->profile);
-    e->sel_mode = (e->profile == PROFILE_EXACT) ? SEL_EXACT_TWOPASS : SEL_LOOKAHEAD_SINGLE;
-    e->index_fmt = static_cast<IndexFmt>(cfg->index_fmt);
-    e->dram_policy = static_cast<EvictionPolicy>(cfg->dram_policy);
 
     e->num_qsa_layers = (cfg->num_qsa_layers > 0U) ? cfg->num_qsa_layers : static_cast<uint32_t>(MFLASH_U_NUM_QSA_LAYERS);
     if (e->num_qsa_layers != static_cast<uint32_t>(MFLASH_U_NUM_QSA_LAYERS)) {
@@ -3055,16 +3928,11 @@ void *mflash_u_create(const UnifiedConfig *cfg, uint64_t d_hbm_pool_ptr, uint64_
         ? cfg->max_bs
         : static_cast<uint32_t>(MFLASH_U_MAX_BS);
 
-    // Phase 2 M1 Convention #1: align max_logical_blks up to even under FMT_SYM_INT4_2K
     const uint32_t raw_blks = (cfg->max_logical_blks > 0U) ? cfg->max_logical_blks : MFLASH_U_DEFAULT_MAX_LOGICAL_BLKS;
-    e->max_logical_blks = mflash_u_align_logical_blks(e->payload_fmt, raw_blks);
+    e->max_logical_blks = raw_blks;
 
     e->hbm_slots_total = cfg->hbm_slots_total;
     e->hbm_slots_per_layer = e->hbm_slots_total / e->num_qsa_layers;
-    e->spec_hbm_slots_per_bank = std::min<uint32_t>(cfg->spec_hbm_slots_per_bank, static_cast<uint32_t>(MFLASH_U_DEFAULT_SPEC_HBM_SLOTS));
-    if (e->payload_fmt == FMT_SYM_INT4_2K) {
-        e->spec_hbm_slots_per_bank = 0U;
-    }
     e->decode_free_per_layer = (cfg->decode_free_per_layer > 0U)
         ? std::min<uint32_t>(cfg->decode_free_per_layer, MFLASH_U_MAX_DECODE_FREE)
         : MFLASH_U_MAX_DECODE_FREE;
@@ -3073,9 +3941,7 @@ void *mflash_u_create(const UnifiedConfig *cfg, uint64_t d_hbm_pool_ptr, uint64_
 
     e->d_hbm_pool = reinterpret_cast<uint8_t *>(static_cast<uintptr_t>(d_hbm_pool_ptr));
     e->d_tail_kv = reinterpret_cast<uint8_t *>(static_cast<uintptr_t>(d_tail_kv_ptr));
-    e->dram_slot_bytes = (e->payload_fmt == FMT_SYM_INT4_2K) ? MFLASH_U_INT4_BLOCK_BYTES : MFLASH_U_FP8_BLOCK_BYTES;
     e->num_ssd_sectors = cfg->nvme_cap_bytes / MFLASH_U_SECTOR_BYTES;
-    e->scales_on_hbm = (cfg->scales_on_hbm != 0U);
 
     std::fill(e->req_base_blk, e->req_base_blk + MFLASH_U_MAX_BS, -1);
 
@@ -3093,14 +3959,8 @@ void *mflash_u_create(const UnifiedConfig *cfg, uint64_t d_hbm_pool_ptr, uint64_
 
     U_CHECK_CUDA(cudaMalloc(reinterpret_cast<void **>(&e->d_mode), sizeof(int32_t)));
     U_CHECK_CUDA(cudaMemset(e->d_mode, 0, sizeof(int32_t)));
-    U_CHECK_CUDA(cudaMalloc(reinterpret_cast<void **>(&e->d_k_pre), sizeof(int32_t)));
-    U_CHECK_CUDA(cudaMemcpy(e->d_k_pre, &e->k_pre, sizeof(int32_t), cudaMemcpyHostToDevice));
     U_CHECK_CUDA(cudaMalloc(reinterpret_cast<void **>(&e->d_residency_bias), sizeof(float)));
     U_CHECK_CUDA(cudaMemset(e->d_residency_bias, 0, sizeof(float)));
-    U_CHECK_CUDA(cudaMalloc(reinterpret_cast<void **>(&e->d_spec_bonus_scale), sizeof(float)));
-    U_CHECK_CUDA(cudaMemcpy(e->d_spec_bonus_scale, &e->spec_bonus_scale, sizeof(float), cudaMemcpyHostToDevice));
-    U_CHECK_CUDA(cudaMalloc(reinterpret_cast<void **>(&e->d_spec_bonus_pos), sizeof(float)));
-    U_CHECK_CUDA(cudaMemcpy(e->d_spec_bonus_pos, &e->spec_bonus_scale, sizeof(float), cudaMemcpyHostToDevice));
     U_CHECK_CUDA(cudaMalloc(reinterpret_cast<void **>(&e->d_bias_partial_sum),
                             static_cast<size_t>(e->max_bs) * MFLASH_U_BIAS_CHUNKS * sizeof(float)));
     U_CHECK_CUDA(cudaMalloc(reinterpret_cast<void **>(&e->d_bias_partial_cnt),
@@ -3110,8 +3970,6 @@ void *mflash_u_create(const UnifiedConfig *cfg, uint64_t d_hbm_pool_ptr, uint64_
 
     U_CHECK_CUDA(cudaMalloc(reinterpret_cast<void **>(&e->d_layer_seq), e->num_qsa_layers * sizeof(uint64_t)));
     U_CHECK_CUDA(cudaMemset(e->d_layer_seq, 0, e->num_qsa_layers * sizeof(uint64_t)));
-    U_CHECK_CUDA(cudaMalloc(reinterpret_cast<void **>(&e->d_spec_layer_seq), e->num_qsa_layers * sizeof(uint64_t)));
-    U_CHECK_CUDA(cudaMemset(e->d_spec_layer_seq, 0, e->num_qsa_layers * sizeof(uint64_t)));
     U_CHECK_CUDA(cudaMalloc(reinterpret_cast<void **>(&e->d_wait_ns), e->num_qsa_layers * sizeof(uint64_t)));
     U_CHECK_CUDA(cudaMemset(e->d_wait_ns, 0, e->num_qsa_layers * sizeof(uint64_t)));
     U_CHECK_CUDA(cudaMalloc(reinterpret_cast<void **>(&e->d_uva_t0_ns), e->num_qsa_layers * sizeof(uint64_t)));
@@ -3120,20 +3978,22 @@ void *mflash_u_create(const UnifiedConfig *cfg, uint64_t d_hbm_pool_ptr, uint64_
     U_CHECK_CUDA(cudaMemset(e->d_uva_wait_ns, 0, e->num_qsa_layers * sizeof(uint64_t)));
     U_CHECK_CUDA(cudaMalloc(reinterpret_cast<void **>(&e->d_steps), e->num_qsa_layers * sizeof(uint64_t)));
     U_CHECK_CUDA(cudaMemset(e->d_steps, 0, e->num_qsa_layers * sizeof(uint64_t)));
-    U_CHECK_CUDA(cudaMalloc(reinterpret_cast<void **>(&e->d_timeout_flag), sizeof(uint32_t)));
-    U_CHECK_CUDA(cudaMemset(e->d_timeout_flag, 0, sizeof(uint32_t)));
+    if (posix_memalign(reinterpret_cast<void **>(&e->h_timeout_flag), 4096, 4096) != 0) {
+        mflash_u_destroy(e);
+        return nullptr;
+    }
+    *e->h_timeout_flag = 0U;
+    U_CHECK_CUDA(cudaHostRegister(e->h_timeout_flag, 4096, cudaHostRegisterMapped));
+    U_CHECK_CUDA(cudaHostGetDevicePointer(reinterpret_cast<void **>(&e->d_timeout_flag), e->h_timeout_flag, 0));
 
     U_CHECK_CUDA(cudaMalloc(reinterpret_cast<void **>(&e->d_stat_hbm_hits), e->num_qsa_layers * sizeof(uint64_t)));
     U_CHECK_CUDA(cudaMemset(e->d_stat_hbm_hits, 0, e->num_qsa_layers * sizeof(uint64_t)));
     U_CHECK_CUDA(cudaMalloc(reinterpret_cast<void **>(&e->d_stat_dram_hits), e->num_qsa_layers * sizeof(uint64_t)));
     U_CHECK_CUDA(cudaMemset(e->d_stat_dram_hits, 0, e->num_qsa_layers * sizeof(uint64_t)));
-    U_CHECK_CUDA(cudaMalloc(reinterpret_cast<void **>(&e->d_stat_spec_hits), e->num_qsa_layers * sizeof(uint64_t)));
-    U_CHECK_CUDA(cudaMemset(e->d_stat_spec_hits, 0, e->num_qsa_layers * sizeof(uint64_t)));
     U_CHECK_CUDA(cudaMalloc(reinterpret_cast<void **>(&e->d_stat_gpu_bypass_steps), e->num_qsa_layers * sizeof(uint64_t)));
     U_CHECK_CUDA(cudaMemset(e->d_stat_gpu_bypass_steps, 0, e->num_qsa_layers * sizeof(uint64_t)));
     U_CHECK_CUDA(cudaMalloc(reinterpret_cast<void **>(&e->d_tmp_hbm_cnt), e->num_qsa_layers * sizeof(uint32_t)));
     U_CHECK_CUDA(cudaMalloc(reinterpret_cast<void **>(&e->d_tmp_dram_cnt), e->num_qsa_layers * sizeof(uint32_t)));
-    U_CHECK_CUDA(cudaMalloc(reinterpret_cast<void **>(&e->d_tmp_spec_cnt), e->num_qsa_layers * sizeof(uint32_t)));
 
     U_CHECK_CUDA(cudaMalloc(reinterpret_cast<void **>(&e->d_cur_miss_count), sizeof(uint32_t)));
     U_CHECK_CUDA(cudaMalloc(reinterpret_cast<void **>(&e->d_cur_valid_counts), MFLASH_U_MAX_BS * sizeof(uint32_t)));
@@ -3159,50 +4019,29 @@ void *mflash_u_create(const UnifiedConfig *cfg, uint64_t d_hbm_pool_ptr, uint64_
     U_CHECK_CUDA(cudaMemset(e->d_flush_pending, 0, e->num_qsa_layers * sizeof(uint32_t)));
     U_CHECK_CUDA(cudaMalloc(reinterpret_cast<void **>(&e->d_req_base_blk), MFLASH_U_MAX_BS * sizeof(int32_t)));
     U_CHECK_CUDA(cudaMemset(e->d_req_base_blk, 0xFF, MFLASH_U_MAX_BS * sizeof(int32_t)));
-    U_CHECK_CUDA(cudaMalloc(reinterpret_cast<void **>(&e->d_decode_free_head), e->num_qsa_layers * sizeof(uint32_t)));
-    U_CHECK_CUDA(cudaMemset(e->d_decode_free_head, 0, e->num_qsa_layers * sizeof(uint32_t)));
+    const size_t dfh_bytes = std::max<size_t>(static_cast<size_t>(e->num_qsa_layers) * sizeof(uint32_t), 4096ULL);
+    if (posix_memalign(reinterpret_cast<void **>(&e->h_decode_free_head), 4096, dfh_bytes) != 0) {
+        mflash_u_destroy(e);
+        return nullptr;
+    }
+    memset(e->h_decode_free_head, 0, dfh_bytes);
+    U_CHECK_CUDA(cudaHostRegister(e->h_decode_free_head, dfh_bytes, cudaHostRegisterMapped));
+    U_CHECK_CUDA(cudaHostGetDevicePointer(reinterpret_cast<void **>(&e->d_decode_free_head), e->h_decode_free_head, 0));
+
+    const size_t dfa_bytes = static_cast<size_t>(e->num_qsa_layers) * MFLASH_U_MAX_DECODE_FREE * sizeof(PtDelta);
+    if (posix_memalign(reinterpret_cast<void **>(&e->h_decode_allocs), 4096, dfa_bytes) != 0) {
+        mflash_u_destroy(e);
+        return nullptr;
+    }
+    memset(e->h_decode_allocs, 0xFF, dfa_bytes);
+    U_CHECK_CUDA(cudaHostRegister(e->h_decode_allocs, dfa_bytes, cudaHostRegisterMapped));
+    U_CHECK_CUDA(cudaHostGetDevicePointer(reinterpret_cast<void **>(&e->d_decode_allocs), e->h_decode_allocs, 0));
     U_CHECK_CUDA(cudaMalloc(reinterpret_cast<void **>(&e->d_decode_free_pool), static_cast<size_t>(e->num_qsa_layers) * MFLASH_U_MAX_DECODE_FREE * sizeof(uint32_t)));
 
     U_CHECK_CUDA(cudaStreamCreateWithFlags(&e->s_uva, cudaStreamNonBlocking));
     for (uint32_t q = 0; q < e->num_qsa_layers; ++q) {
-        U_CHECK_CUDA(cudaEventCreateWithFlags(&e->ev_p1_start[q], cudaEventDisableTiming));
-        U_CHECK_CUDA(cudaEventCreateWithFlags(&e->ev_p1_done[q], cudaEventDisableTiming));
         U_CHECK_CUDA(cudaEventCreateWithFlags(&e->ev_p2_uva_start[q], cudaEventDisableTiming));
         U_CHECK_CUDA(cudaEventCreateWithFlags(&e->ev_p2_uva_done[q], cudaEventDisableTiming));
-    }
-
-    // Speculative Phase-1 HBM double buffer & staging (only when spec_hbm_slots_per_bank > 0)
-    if (e->spec_hbm_slots_per_bank > 0U) {
-        U_CHECK_CUDA(cudaMalloc(reinterpret_cast<void **>(&e->d_spec_hbm),
-                                static_cast<size_t>(MFLASH_U_STAGING_BANKS) * e->spec_hbm_slots_per_bank * MFLASH_U_FP8_BLOCK_BYTES));
-        U_CHECK_CUDA(cudaMalloc(reinterpret_cast<void **>(&e->d_spec_slot),
-                                static_cast<size_t>(e->num_qsa_layers) * e->max_logical_blks * sizeof(int32_t)));
-        U_CHECK_CUDA(cudaMemset(e->d_spec_slot, 0xFF, static_cast<size_t>(e->num_qsa_layers) * e->max_logical_blks * sizeof(int32_t)));
-        U_CHECK_CUDA(cudaMalloc(reinterpret_cast<void **>(&e->d_spec_prev_lidx),
-                                static_cast<size_t>(e->num_qsa_layers) * e->spec_hbm_slots_per_bank * sizeof(int32_t)));
-        U_CHECK_CUDA(cudaMemset(e->d_spec_prev_lidx, 0xFF, static_cast<size_t>(e->num_qsa_layers) * e->spec_hbm_slots_per_bank * sizeof(int32_t)));
-        U_CHECK_CUDA(cudaMalloc(reinterpret_cast<void **>(&e->d_cur_spec_mc), e->num_qsa_layers * sizeof(uint32_t)));
-        U_CHECK_CUDA(cudaMemset(e->d_cur_spec_mc, 0, e->num_qsa_layers * sizeof(uint32_t)));
-        U_CHECK_CUDA(cudaMalloc(reinterpret_cast<void **>(&e->d_p1_dram_cnt), e->num_qsa_layers * sizeof(uint32_t)));
-        U_CHECK_CUDA(cudaMemset(e->d_p1_dram_cnt, 0, e->num_qsa_layers * sizeof(uint32_t)));
-        U_CHECK_CUDA(cudaMalloc(reinterpret_cast<void **>(&e->d_p1_ssd_cnt), e->num_qsa_layers * sizeof(uint32_t)));
-        U_CHECK_CUDA(cudaMemset(e->d_p1_ssd_cnt, 0, e->num_qsa_layers * sizeof(uint32_t)));
-        U_CHECK_CUDA(cudaMalloc(reinterpret_cast<void **>(&e->d_p1_woke_cpu), e->num_qsa_layers * sizeof(uint32_t)));
-        U_CHECK_CUDA(cudaMemset(e->d_p1_woke_cpu, 0, e->num_qsa_layers * sizeof(uint32_t)));
-        U_CHECK_CUDA(cudaMalloc(reinterpret_cast<void **>(&e->d_p1_dram_worklist),
-                                static_cast<size_t>(e->num_qsa_layers) * e->spec_hbm_slots_per_bank * sizeof(UnifiedDramWorkItem)));
-
-        const size_t sst_bytes = static_cast<size_t>(MFLASH_U_STAGING_BANKS) * e->spec_hbm_slots_per_bank * MFLASH_U_SECTOR_BYTES;
-        if (posix_memalign(reinterpret_cast<void **>(&e->h_spec_staging), 4096, sst_bytes) != 0) {
-            mflash_u_destroy(e);
-            return nullptr;
-        }
-        first_touch_on_cpu(e->h_spec_staging, sst_bytes, stg_cpu, stg_numa);
-        U_CHECK_CUDA(cudaHostRegister(e->h_spec_staging, sst_bytes, cudaHostRegisterMapped));
-        U_CHECK_CUDA(cudaHostGetDevicePointer(reinterpret_cast<void **>(&e->d_spec_staging), e->h_spec_staging, 0));
-    } else {
-        U_CHECK_CUDA(cudaMalloc(reinterpret_cast<void **>(&e->d_p1_woke_cpu), e->num_qsa_layers * sizeof(uint32_t)));
-        U_CHECK_CUDA(cudaMemset(e->d_p1_woke_cpu, 0, e->num_qsa_layers * sizeof(uint32_t)));
     }
 
     // Doorbells & Staging
@@ -3216,6 +4055,16 @@ void *mflash_u_create(const UnifiedConfig *cfg, uint64_t d_hbm_pool_ptr, uint64_
     U_CHECK_CUDA(cudaHostRegister(e->h_doorbells, db_bytes, cudaHostRegisterMapped));
     U_CHECK_CUDA(cudaHostGetDevicePointer(reinterpret_cast<void **>(&e->d_doorbells), e->h_doorbells, 0));
 
+    const size_t cmp_bytes = static_cast<size_t>(e->num_qsa_layers) * sizeof(CompactLayerCtrl);
+    if (posix_memalign(reinterpret_cast<void **>(&e->h_compact), 4096, cmp_bytes) != 0) {
+        mflash_u_destroy(e);
+        return nullptr;
+    }
+    first_touch_on_cpu(e->h_compact, cmp_bytes, 0, 0);
+    memset(e->h_compact, 0, cmp_bytes);
+    U_CHECK_CUDA(cudaHostRegister(e->h_compact, cmp_bytes, cudaHostRegisterMapped));
+    U_CHECK_CUDA(cudaHostGetDevicePointer(reinterpret_cast<void **>(&e->d_compact), e->h_compact, 0));
+
     const size_t st_bytes = static_cast<size_t>(MFLASH_U_STAGING_BANKS) * MFLASH_U_MAX_MISS_PER_LAYER * MFLASH_U_SECTOR_BYTES;
     if (posix_memalign(reinterpret_cast<void **>(&e->h_staging), 4096, st_bytes) != 0) {
         mflash_u_destroy(e);
@@ -3225,12 +4074,12 @@ void *mflash_u_create(const UnifiedConfig *cfg, uint64_t d_hbm_pool_ptr, uint64_
     U_CHECK_CUDA(cudaHostRegister(e->h_staging, st_bytes, cudaHostRegisterMapped));
     U_CHECK_CUDA(cudaHostGetDevicePointer(reinterpret_cast<void **>(&e->d_staging), e->h_staging, 0));
 
-    // Tier-1 NUMA-0 Pinned DRAM Pool + Dynamic Touch Bitmap
-    if (cfg->dram_budget_bytes >= static_cast<uint64_t>(e->num_qsa_layers) * e->dram_slot_bytes) {
-        const uint64_t total_vslots = cfg->dram_budget_bytes / e->dram_slot_bytes;
+    // Tier-2 NUMA-0 Pinned DRAM Pool + Dynamic Touch Bitmap (optional: dram_budget_bytes == 0 supported cleanly)
+    if (cfg->dram_budget_bytes >= static_cast<uint64_t>(e->num_qsa_layers) * MFLASH_U_FP8_BLOCK_BYTES) {
+        const uint64_t total_vslots = cfg->dram_budget_bytes / MFLASH_U_FP8_BLOCK_BYTES;
         const uint32_t vspl = static_cast<uint32_t>(total_vslots / e->num_qsa_layers);
         if (vspl > 0U) {
-            const size_t actual_bytes = static_cast<size_t>(vspl) * e->num_qsa_layers * e->dram_slot_bytes;
+            const size_t actual_bytes = static_cast<size_t>(vspl) * e->num_qsa_layers * MFLASH_U_FP8_BLOCK_BYTES;
             void *vp = mmap(nullptr, actual_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
             if (vp == MAP_FAILED) {
                 mflash_u_destroy(e);
@@ -3266,24 +4115,18 @@ void *mflash_u_create(const UnifiedConfig *cfg, uint64_t d_hbm_pool_ptr, uint64_
         }
     }
 
-    // Sym-INT4 Scales Allocation
-    if (e->payload_fmt == FMT_SYM_INT4_2K) {
-        e->scales_bytes = static_cast<size_t>(e->num_qsa_layers) * e->max_logical_blks * MFLASH_U_INT4_SCALES_PER_BLK * sizeof(__half);
-        if (e->scales_on_hbm) {
-            U_CHECK_CUDA(cudaMalloc(reinterpret_cast<void **>(&e->d_logical_scales), e->scales_bytes));
-            U_CHECK_CUDA(cudaMemset(e->d_logical_scales, 0, e->scales_bytes));
-        } else {
-            void *sp = mmap(nullptr, e->scales_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-            if (sp == MAP_FAILED) {
-                mflash_u_destroy(e);
-                return nullptr;
-            }
-            first_touch_on_cpu(sp, e->scales_bytes, 0, 0);
-            e->h_logical_scales = static_cast<__half *>(sp);
-            U_CHECK_CUDA(cudaHostRegister(sp, e->scales_bytes, cudaHostRegisterMapped));
-            U_CHECK_CUDA(cudaHostGetDevicePointer(reinterpret_cast<void **>(&e->d_logical_scales), sp, 0));
+    if (e->hbm_slots_per_layer > 0U && e->dram_slots_per_layer > 0U) {
+        e->hbm_touched_words = (e->hbm_slots_per_layer + 31U) >> 5;
+        const size_t hbmp_bytes = static_cast<size_t>(e->num_qsa_layers) * e->hbm_touched_words * sizeof(uint32_t);
+        U_CHECK_CUDA(cudaMalloc(reinterpret_cast<void **>(&e->d_hbm_touched_bits), hbmp_bytes));
+        U_CHECK_CUDA(cudaMemset(e->d_hbm_touched_bits, 0, hbmp_bytes));
+        if (posix_memalign(reinterpret_cast<void **>(&e->h_hbm_touched_bits), 4096, std::max<size_t>(hbmp_bytes, 4096ULL)) != 0) {
+            mflash_u_destroy(e);
+            return nullptr;
         }
-        e->sector_pairer.init(e->max_bs, e->num_qsa_layers, e->max_logical_blks);
+        memset(e->h_hbm_touched_bits, 0, hbmp_bytes);
+        U_CHECK_CUDA(cudaHostRegister(e->h_hbm_touched_bits, std::max<size_t>(hbmp_bytes, 4096ULL), cudaHostRegisterMapped));
+        U_CHECK_CUDA(cudaHostGetDevicePointer(reinterpret_cast<void **>(&e->d_host_hbm_touched_bits), e->h_hbm_touched_bits, 0));
     }
 
     U_CHECK_CUDA(cudaDeviceSynchronize());
@@ -3326,16 +4169,11 @@ void *mflash_u_create(const UnifiedConfig *cfg, uint64_t d_hbm_pool_ptr, uint64_
         }
     }
 
-    const size_t sst_bytes = (e->spec_hbm_slots_per_bank > 0U)
-        ? (static_cast<size_t>(MFLASH_U_STAGING_BANKS) * e->spec_hbm_slots_per_bank * MFLASH_U_SECTOR_BYTES)
-        : 0ULL;
-    struct iovec reg_iovs[2] = {
+    struct iovec reg_iovs[1] = {
         {e->h_staging, st_bytes},
-        {e->h_spec_staging, sst_bytes},
     };
-    const int nr_reg = (e->h_spec_staging != nullptr && sst_bytes > 0ULL) ? 2 : 1;
     for (uint32_t i = 0; i < e->io_workers; ++i) {
-        const int rc = e->rings[i].init(U_URING_DEPTH, reg_iovs, nr_reg, e->ssd_fd, true, compute_numa1_cpu(64 + static_cast<int>(i)));
+        const int rc = e->rings[i].init(U_URING_DEPTH, reg_iovs, 1U, e->ssd_fd, true, compute_numa1_cpu(64 + static_cast<int>(i)));
         if (rc != 0) {
             fprintf(stderr, "mflash_u_create io_uring worker %u init failed rc=%d\n", i, rc);
             mflash_u_destroy(e);
@@ -3350,12 +4188,9 @@ void *mflash_u_create(const UnifiedConfig *cfg, uint64_t d_hbm_pool_ptr, uint64_
     e->h_access_cnt.assign(pt_elems, 0U);
     e->h_prefill_hotness.assign(pt_elems, 0U);
     e->hbm_meta.resize(e->hbm_slots_total);
-    if (e->spec_hbm_slots_per_bank > 0U) {
-        e->spec_slot_of_lidx.assign(pt_elems, -1);
-    }
     e->lba_flush_seq.assign(static_cast<size_t>(e->num_ssd_sectors), 0U);
     for (uint32_t q = 0; q < e->num_qsa_layers; ++q) {
-        e->dram_policies[q].init(static_cast<int32_t>(q), e->dram_slots_per_layer, e->max_logical_blks, e->dram_policy);
+        e->dram_policies[q].init(static_cast<int32_t>(q), e->dram_slots_per_layer, e->max_logical_blks);
         e->delta_builders[q].init(e->max_logical_blks);
         e->cur_write_alloc_buf[q] = static_cast<uint8_t *>(malloc(static_cast<size_t>(e->max_bs) * MFLASH_U_FP8_BLOCK_BYTES));
     }
@@ -3389,17 +4224,15 @@ void mflash_u_destroy(void *handle) {
         for (uint32_t i = 1; i < e->io_workers; ++i) pthread_join(e->io_threads[i], nullptr);
     }
     for (uint32_t i = 0; i < e->io_workers; ++i) e->rings[i].destroy();
+    e->ngram.destroy();
     for (uint32_t q = 0; q < e->num_qsa_layers; ++q) {
         if (e->cur_write_alloc_buf[q]) free(e->cur_write_alloc_buf[q]);
-        if (e->ev_p1_start[q]) cudaEventDestroy(e->ev_p1_start[q]);
-        if (e->ev_p1_done[q]) cudaEventDestroy(e->ev_p1_done[q]);
         if (e->ev_p2_uva_start[q]) cudaEventDestroy(e->ev_p2_uva_start[q]);
         if (e->ev_p2_uva_done[q]) cudaEventDestroy(e->ev_p2_uva_done[q]);
     }
     if (e->s_uva) cudaStreamDestroy(e->s_uva);
-    if (e->d_spec_hbm) cudaFree(e->d_spec_hbm);
-    if (e->h_spec_staging) { cudaHostUnregister(e->h_spec_staging); free(e->h_spec_staging); }
     if (e->h_staging) { cudaHostUnregister(e->h_staging); free(e->h_staging); }
+    if (e->h_compact) { cudaHostUnregister(e->h_compact); free(e->h_compact); }
     if (e->h_doorbells) { cudaHostUnregister(e->h_doorbells); free(e->h_doorbells); }
     if (e->h_dram_pool) {
         if (e->dram_pool_registered) cudaHostUnregister(e->h_dram_pool);
@@ -3407,41 +4240,28 @@ void mflash_u_destroy(void *handle) {
     }
     if (e->h_dram_touched_bits) { cudaHostUnregister(e->h_dram_touched_bits); free(e->h_dram_touched_bits); }
     if (e->d_dram_touched_bits) cudaFree(e->d_dram_touched_bits);
-    if (e->scales_on_hbm) {
-        if (e->d_logical_scales) cudaFree(e->d_logical_scales);
-    } else if (e->h_logical_scales) {
-        cudaHostUnregister(e->h_logical_scales);
-        munmap(e->h_logical_scales, e->scales_bytes);
-    }
+    if (e->h_hbm_touched_bits) { cudaHostUnregister(e->h_hbm_touched_bits); free(e->h_hbm_touched_bits); }
+    if (e->d_hbm_touched_bits) cudaFree(e->d_hbm_touched_bits);
     if (e->flush_ring) free(e->flush_ring);
     if (e->h_pf_bounce) free(e->h_pf_bounce);
-    if (e->d_pf_int4_scratch) cudaFree(e->d_pf_int4_scratch);
     if (e->d_pf_read_scratch) cudaFree(e->d_pf_read_scratch);
-    if (e->d_pf_lidxs) cudaFree(e->d_pf_lidxs);
-    if (e->d_pf_hslots) cudaFree(e->d_pf_hslots);
 
     if (e->d_fp8_lut) cudaFree(e->d_fp8_lut);
     if (e->d_mode) cudaFree(e->d_mode);
-    if (e->d_k_pre) cudaFree(e->d_k_pre);
     if (e->d_residency_bias) cudaFree(e->d_residency_bias);
-    if (e->d_spec_bonus_scale) cudaFree(e->d_spec_bonus_scale);
-    if (e->d_spec_bonus_pos) cudaFree(e->d_spec_bonus_pos);
     if (e->d_bias_partial_sum) cudaFree(e->d_bias_partial_sum);
     if (e->d_bias_partial_cnt) cudaFree(e->d_bias_partial_cnt);
     if (e->d_layer_seq) cudaFree(e->d_layer_seq);
-    if (e->d_spec_layer_seq) cudaFree(e->d_spec_layer_seq);
     if (e->d_wait_ns) cudaFree(e->d_wait_ns);
     if (e->d_uva_t0_ns) cudaFree(e->d_uva_t0_ns);
     if (e->d_uva_wait_ns) cudaFree(e->d_uva_wait_ns);
     if (e->d_steps) cudaFree(e->d_steps);
-    if (e->d_timeout_flag) cudaFree(e->d_timeout_flag);
+    if (e->h_timeout_flag) { cudaHostUnregister(e->h_timeout_flag); free(e->h_timeout_flag); }
     if (e->d_stat_hbm_hits) cudaFree(e->d_stat_hbm_hits);
     if (e->d_stat_dram_hits) cudaFree(e->d_stat_dram_hits);
-    if (e->d_stat_spec_hits) cudaFree(e->d_stat_spec_hits);
     if (e->d_stat_gpu_bypass_steps) cudaFree(e->d_stat_gpu_bypass_steps);
     if (e->d_tmp_hbm_cnt) cudaFree(e->d_tmp_hbm_cnt);
     if (e->d_tmp_dram_cnt) cudaFree(e->d_tmp_dram_cnt);
-    if (e->d_tmp_spec_cnt) cudaFree(e->d_tmp_spec_cnt);
     if (e->d_cur_miss_count) cudaFree(e->d_cur_miss_count);
     if (e->d_cur_valid_counts) cudaFree(e->d_cur_valid_counts);
     if (e->d_cur_miss_dst) cudaFree(e->d_cur_miss_dst);
@@ -3453,19 +4273,31 @@ void mflash_u_destroy(void *handle) {
     if (e->d_nvme_miss_count) cudaFree(e->d_nvme_miss_count);
     if (e->d_layer_blk_ids) cudaFree(e->d_layer_blk_ids);
     if (e->d_page_table) cudaFree(e->d_page_table);
-    if (e->d_spec_slot) cudaFree(e->d_spec_slot);
-    if (e->d_spec_prev_lidx) cudaFree(e->d_spec_prev_lidx);
-    if (e->d_cur_spec_mc) cudaFree(e->d_cur_spec_mc);
-    if (e->d_p1_dram_cnt) cudaFree(e->d_p1_dram_cnt);
-    if (e->d_p1_ssd_cnt) cudaFree(e->d_p1_ssd_cnt);
-    if (e->d_p1_woke_cpu) cudaFree(e->d_p1_woke_cpu);
-    if (e->d_p1_dram_worklist) cudaFree(e->d_p1_dram_worklist);
     if (e->d_layer_bypass) cudaFree(e->d_layer_bypass);
     if (e->d_layer_was_dirty) cudaFree(e->d_layer_was_dirty);
     if (e->d_flush_pending) cudaFree(e->d_flush_pending);
     if (e->d_req_base_blk) cudaFree(e->d_req_base_blk);
-    if (e->d_decode_free_head) cudaFree(e->d_decode_free_head);
+    if (e->h_decode_free_head) { cudaHostUnregister(e->h_decode_free_head); free(e->h_decode_free_head); }
+    if (e->h_decode_allocs) { cudaHostUnregister(e->h_decode_allocs); free(e->h_decode_allocs); }
     if (e->d_decode_free_pool) cudaFree(e->d_decode_free_pool);
+    if (e->d_verify_kv) cudaFree(e->d_verify_kv);
+    if (e->d_verify_dedup_slot) cudaFree(e->d_verify_dedup_slot);
+    if (e->d_verify_dedup_lidxs) cudaFree(e->d_verify_dedup_lidxs);
+    if (e->d_verify_dedup_cnt) cudaFree(e->d_verify_dedup_cnt);
+    if (e->d_verify_dram_cnt) cudaFree(e->d_verify_dram_cnt);
+    if (e->d_verify_miss_cnt) cudaFree(e->d_verify_miss_cnt);
+    if (e->d_verify_aborted) cudaFree(e->d_verify_aborted);
+    if (e->d_verify_force_cpu) cudaFree(e->d_verify_force_cpu);
+    if (e->d_verify_need_cpu) cudaFree(e->d_verify_need_cpu);
+    if (e->d_verify_dram_worklist) cudaFree(e->d_verify_dram_worklist);
+    if (e->d_verify_dram_hbm) cudaFree(e->d_verify_dram_hbm);
+    if (e->d_verify_row_bids) cudaFree(e->d_verify_row_bids);
+    if (e->d_verify_row_valid_counts) cudaFree(e->d_verify_row_valid_counts);
+    if (e->d_verify_layer_seq) cudaFree(e->d_verify_layer_seq);
+    if (e->d_verify_flush_head) cudaFree(e->d_verify_flush_head);
+    if (e->d_verify_flush_touched) cudaFree(e->d_verify_flush_touched);
+    if (e->h_verify_miss_db) { cudaHostUnregister(e->h_verify_miss_db); free(e->h_verify_miss_db); }
+    if (e->h_verify_flush_rings) { cudaHostUnregister(e->h_verify_flush_rings); free(e->h_verify_flush_rings); }
     if (e->flush_fd >= 0) close(e->flush_fd);
     if (e->ssd_fd >= 0) close(e->ssd_fd);
     delete e;
@@ -3476,29 +4308,37 @@ void mflash_u_reset_all(void *handle) {
     MFlashUnifiedEngine *e = static_cast<MFlashUnifiedEngine *>(handle);
     mflash_u_drain_flushes(handle);
     cudaMemset(e->d_layer_seq, 0, e->num_qsa_layers * sizeof(uint64_t));
-    cudaMemset(e->d_spec_layer_seq, 0, e->num_qsa_layers * sizeof(uint64_t));
     cudaMemset(e->d_wait_ns, 0, e->num_qsa_layers * sizeof(uint64_t));
     cudaMemset(e->d_uva_t0_ns, 0, e->num_qsa_layers * sizeof(uint64_t));
     cudaMemset(e->d_uva_wait_ns, 0, e->num_qsa_layers * sizeof(uint64_t));
     cudaMemset(e->d_steps, 0, e->num_qsa_layers * sizeof(uint64_t));
-    cudaMemset(e->d_timeout_flag, 0, sizeof(uint32_t));
+    if (e->h_timeout_flag) __atomic_store_n(e->h_timeout_flag, 0U, __ATOMIC_RELEASE);
     cudaMemset(e->d_page_table, 0xFF, static_cast<size_t>(e->num_qsa_layers) * e->max_logical_blks * sizeof(int32_t));
-    if (e->d_spec_slot) cudaMemset(e->d_spec_slot, 0xFF, static_cast<size_t>(e->num_qsa_layers) * e->max_logical_blks * sizeof(int32_t));
-    if (e->d_spec_prev_lidx && e->spec_hbm_slots_per_bank > 0U) {
-        cudaMemset(e->d_spec_prev_lidx, 0xFF, static_cast<size_t>(e->num_qsa_layers) * e->spec_hbm_slots_per_bank * sizeof(int32_t));
-    }
-    if (e->d_cur_spec_mc) cudaMemset(e->d_cur_spec_mc, 0, e->num_qsa_layers * sizeof(uint32_t));
-    if (e->d_p1_dram_cnt) cudaMemset(e->d_p1_dram_cnt, 0, e->num_qsa_layers * sizeof(uint32_t));
-    if (e->d_p1_ssd_cnt) cudaMemset(e->d_p1_ssd_cnt, 0, e->num_qsa_layers * sizeof(uint32_t));
-    if (e->d_p1_woke_cpu) cudaMemset(e->d_p1_woke_cpu, 0, e->num_qsa_layers * sizeof(uint32_t));
     if (e->d_dram_touched_bits && e->touched_words > 0U) {
         cudaMemset(e->d_dram_touched_bits, 0, static_cast<size_t>(e->num_qsa_layers) * e->touched_words * sizeof(uint32_t));
+    }
+    if (e->d_hbm_touched_bits && e->hbm_touched_words > 0U) {
+        cudaMemset(e->d_hbm_touched_bits, 0, static_cast<size_t>(e->num_qsa_layers) * e->hbm_touched_words * sizeof(uint32_t));
     }
     cudaMemset(e->d_layer_bypass, 0, e->num_qsa_layers * sizeof(uint32_t));
     cudaMemset(e->d_layer_was_dirty, 0, e->num_qsa_layers * sizeof(uint32_t));
     cudaMemset(e->d_flush_pending, 0, e->num_qsa_layers * sizeof(uint32_t));
+    if (e->d_verify_flush_touched) cudaMemset(e->d_verify_flush_touched, 0, e->num_qsa_layers * sizeof(uint32_t));
     cudaMemset(e->d_req_base_blk, 0xFF, MFLASH_U_MAX_BS * sizeof(int32_t));
-    cudaMemset(e->d_decode_free_head, 0, e->num_qsa_layers * sizeof(uint32_t));
+    if (e->h_decode_free_head) memset(e->h_decode_free_head, 0, static_cast<size_t>(e->num_qsa_layers) * sizeof(uint32_t));
+    if (e->h_decode_allocs) memset(e->h_decode_allocs, 0xFF, static_cast<size_t>(e->num_qsa_layers) * MFLASH_U_MAX_DECODE_FREE * sizeof(PtDelta));
+    if (e->verify_initialized.load(std::memory_order_acquire)) {
+        if (e->d_verify_layer_seq) cudaMemset(e->d_verify_layer_seq, 0, e->num_qsa_layers * sizeof(uint64_t));
+        if (e->d_verify_flush_head) cudaMemset(e->d_verify_flush_head, 0, e->num_qsa_layers * sizeof(uint64_t));
+        if (e->d_verify_flush_touched) cudaMemset(e->d_verify_flush_touched, 0, e->num_qsa_layers * sizeof(uint32_t));
+        if (e->d_verify_dedup_cnt) cudaMemset(e->d_verify_dedup_cnt, 0, e->num_qsa_layers * sizeof(uint32_t));
+        if (e->d_verify_dram_cnt) cudaMemset(e->d_verify_dram_cnt, 0, e->num_qsa_layers * sizeof(uint32_t));
+        if (e->d_verify_miss_cnt) cudaMemset(e->d_verify_miss_cnt, 0, e->num_qsa_layers * sizeof(uint32_t));
+        if (e->d_verify_aborted) cudaMemset(e->d_verify_aborted, 0, e->num_qsa_layers * sizeof(uint32_t));
+        if (e->d_verify_dedup_slot) {
+            cudaMemset(e->d_verify_dedup_slot, 0xFF, static_cast<size_t>(e->num_qsa_layers) * e->max_logical_blks * sizeof(uint32_t));
+        }
+    }
     cudaDeviceSynchronize();
 
     e->reset_ack.store(false, std::memory_order_release);
@@ -3511,60 +4351,30 @@ void mflash_u_set_idle(void *handle, int idle) {
     if (!handle) return;
     MFlashUnifiedEngine *e = static_cast<MFlashUnifiedEngine *>(handle);
     if (idle != 0) {
-        e->active_route = ROUTE_IDLE;
+        e->active_tier = CACHE_IDLE;
         e->io_workers_awake.store(false, std::memory_order_release);
         e->poller_idle.store(true, std::memory_order_release);
     } else {
-        e->active_route = e->prepared_route;
-        e->io_workers_awake.store(e->active_route == ROUTE_TRITIER_SPILL, std::memory_order_release);
+        e->active_tier = e->prepared_tier;
+        e->io_workers_awake.store(e->active_tier == CACHE_SPILL_NVME, std::memory_order_release);
         e->poller_idle.store(false, std::memory_order_release);
     }
-    const int32_t m = static_cast<int32_t>(e->active_route);
+    const int32_t m = static_cast<int32_t>(e->active_tier);
     cudaMemcpy(e->d_mode, &m, sizeof(int32_t), cudaMemcpyHostToDevice);
     cudaDeviceSynchronize();
-}
-
-int mflash_u_set_profile(void *handle, UnifiedProfile profile, IndexFmt idx_fmt, EvictionPolicy policy) {
-    if (!handle) return -EINVAL;
-    MFlashUnifiedEngine *e = static_cast<MFlashUnifiedEngine *>(handle);
-    if (e->payload_fmt == FMT_FP8_4K && profile == PROFILE_APPROX_INT4) return -EINVAL;
-    if (e->payload_fmt == FMT_SYM_INT4_2K && profile != PROFILE_APPROX_INT4) return -EINVAL;
-
-    e->profile = profile;
-    e->sel_mode = (profile == PROFILE_EXACT) ? SEL_EXACT_TWOPASS : SEL_LOOKAHEAD_SINGLE;
-    e->index_fmt = idx_fmt;
-    e->dram_policy = policy;
-    for (uint32_t q = 0; q < e->num_qsa_layers; ++q) {
-        e->dram_policies[q].set_policy(policy);
-    }
-    return 0;
 }
 
 void mflash_u_set_runtime_knobs(
     void *handle,
     float residency_bias,
-    float spec_bonus_scale,
-    int32_t k_pre,
-    uint32_t max_spec_ssd_blks,
-    int32_t max_gap_p1,
-    int32_t max_gap_p2
+    int32_t max_gap
 ) {
     if (!handle) return;
     MFlashUnifiedEngine *e = static_cast<MFlashUnifiedEngine *>(handle);
-    if (k_pre < 1) k_pre = 1;
-    if (k_pre > MFLASH_U_TOPK_BLKS) k_pre = MFLASH_U_TOPK_BLKS;
     e->residency_bias = residency_bias;
-    e->spec_bonus_scale = spec_bonus_scale;
-    e->k_pre = k_pre;
-    e->max_spec_ssd_blks = max_spec_ssd_blks;
-    e->max_gap_p1 = (max_gap_p1 > 6) ? 6 : max_gap_p1;
-    e->max_gap_p2 = (max_gap_p2 > 6) ? 6 : max_gap_p2;
+    e->max_gap = (max_gap < 0) ? 0 : ((max_gap > 6) ? 6 : max_gap);
 
-    const float spec_pos = std::fabs(spec_bonus_scale);
     cudaMemcpy(e->d_residency_bias, &residency_bias, sizeof(float), cudaMemcpyHostToDevice);
-    cudaMemcpy(e->d_spec_bonus_scale, &spec_bonus_scale, sizeof(float), cudaMemcpyHostToDevice);
-    cudaMemcpy(e->d_spec_bonus_pos, &spec_pos, sizeof(float), cudaMemcpyHostToDevice);
-    cudaMemcpy(e->d_k_pre, &k_pre, sizeof(int32_t), cudaMemcpyHostToDevice);
     cudaDeviceSynchronize();
 }
 
@@ -3573,17 +4383,8 @@ int mflash_u_register_request(void *handle, int32_t req_slot, uint32_t expected_
     MFlashUnifiedEngine *e = static_cast<MFlashUnifiedEngine *>(handle);
     if (req_slot <= 0 || static_cast<uint32_t>(req_slot) >= e->max_bs) return -EINVAL;
 
-    int32_t reserve_blks = static_cast<int32_t>((expected_tokens + 3U) / 4U + 64U);
-    if (e->payload_fmt == FMT_SYM_INT4_2K) {
-        reserve_blks = (reserve_blks + 1) & ~1;
-    }
-
-    int32_t base = 0;
-    if (base_override >= 0) {
-        base = (e->payload_fmt == FMT_SYM_INT4_2K) ? ((base_override + 1) & ~1) : base_override;
-    } else {
-        base = (e->payload_fmt == FMT_SYM_INT4_2K) ? ((e->next_logical_cursor + 1) & ~1) : e->next_logical_cursor;
-    }
+    const int32_t reserve_blks = static_cast<int32_t>((expected_tokens + 3U) / 4U + 64U);
+    const int32_t base = (base_override >= 0) ? base_override : e->next_logical_cursor;
     if (base + reserve_blks > static_cast<int32_t>(e->max_logical_blks)) {
         fprintf(stderr, "mflash_u_register_request logical overflow base=%d reserve=%d max=%u\n",
                 base, reserve_blks, e->max_logical_blks);
@@ -3593,7 +4394,6 @@ int mflash_u_register_request(void *handle, int32_t req_slot, uint32_t expected_
     e->req_base_blk[req_slot] = base;
     e->req_prefill_blks[req_slot] = 0;
     e->req_saved_blks[req_slot] = 0;
-    if (e->payload_fmt == FMT_SYM_INT4_2K) e->sector_pairer.reset_request(req_slot);
     if (base + reserve_blks > e->next_logical_cursor) {
         e->next_logical_cursor = base + reserve_blks;
     }
@@ -3624,173 +4424,52 @@ int mflash_u_write_prefill(
     cudaStream_t st = reinterpret_cast<cudaStream_t>(static_cast<uintptr_t>(stream_ptr));
     uint32_t *lba_layer = &e->h_lba_table[static_cast<size_t>(q_idx) * static_cast<size_t>(e->max_logical_blks)];
     int32_t *pt_layer = &e->h_page_table[static_cast<size_t>(q_idx) * static_cast<size_t>(e->max_logical_blks)];
-    const uint32_t stride_lba = mflash_u_lba_stride(e->payload_fmt, e->max_logical_blks);
+    const uint32_t stride_lba = mflash_u_lba_stride(e->max_logical_blks);
     const bool use_contig = (static_cast<uint64_t>(e->num_qsa_layers) * static_cast<uint64_t>(stride_lba) <= e->num_ssd_sectors);
 
-    if (e->payload_fmt == FMT_FP8_4K) {
-        const size_t nbytes = static_cast<size_t>(n_blks) * MFLASH_U_FP8_BLOCK_BYTES;
-        if (ensure_pf_bounce(e, nbytes) != 0) return -ENOMEM;
-        if (d_fp8_blks_ptr != 0ULL) {
-            cudaMemcpyAsync(e->h_pf_bounce, reinterpret_cast<const void *>(static_cast<uintptr_t>(d_fp8_blks_ptr)),
-                            nbytes, cudaMemcpyDeviceToHost, st);
-            cudaStreamSynchronize(st);
-        }
-
-        uint32_t done = 0U;
-        while (done < n_blks) {
-            uint32_t chunk = std::min<uint32_t>(n_blks - done, 1024U);
-            uint32_t lba0 = 0U;
-            if (use_contig) {
-                lba0 = contiguous_or_alloc_lba(e, q_idx, base + static_cast<int32_t>(start_blk + done));
-            } else {
-                if (e->ssd_cursor >= e->num_ssd_sectors) e->ssd_cursor = 0ULL;
-                if (e->ssd_cursor + chunk > e->num_ssd_sectors) {
-                    chunk = static_cast<uint32_t>(e->num_ssd_sectors - e->ssd_cursor);
-                    if (chunk == 0U) { e->ssd_cursor = 0ULL; continue; }
-                }
-                lba0 = static_cast<uint32_t>(e->ssd_cursor);
-                e->ssd_cursor += chunk;
-            }
-            if (e->ssd_fd >= 0) {
-                const ssize_t bytes = static_cast<ssize_t>(chunk) * static_cast<ssize_t>(MFLASH_U_SECTOR_BYTES);
-                const ssize_t w = pwrite(e->ssd_fd, e->h_pf_bounce + static_cast<size_t>(done) * MFLASH_U_SECTOR_BYTES,
-                                         static_cast<size_t>(bytes), static_cast<off_t>(lba0) * static_cast<off_t>(MFLASH_U_SECTOR_BYTES));
-                if (w != bytes) return -errno;
-            }
-            for (uint32_t i = 0; i < chunk; ++i) {
-                lba_layer[base + static_cast<int32_t>(start_blk + done + i)] = lba0 + i;
-            }
-            done += chunk;
-        }
-
-        if (e->dram_slots_per_layer > 0U && e->h_dram_pool != nullptr) {
-            const uint32_t i_start = (n_blks > e->dram_slots_per_layer) ? (n_blks - e->dram_slots_per_layer) : 0U;
-            for (uint32_t i = i_start; i < n_blks; ++i) {
-                const int32_t lidx = base + static_cast<int32_t>(start_blk + i);
-                const int32_t gslot = e->dram_policies[q_idx].alloc_and_insert(lidx, 0U, 1U, pt_layer, nullptr);
-                if (gslot >= 0) {
-                    memcpy(e->h_dram_pool + static_cast<size_t>(gslot) * MFLASH_U_FP8_BLOCK_BYTES,
-                           e->h_pf_bounce + static_cast<size_t>(i) * MFLASH_U_FP8_BLOCK_BYTES, MFLASH_U_FP8_BLOCK_BYTES);
-                }
-            }
-        }
-    } else {
-        // FMT_SYM_INT4_2K: quantize on GPU -> D2H 2 KiB blocks -> Pair-to-Sector 4 KiB O_DIRECT pwrite
-        const size_t int4_bytes = static_cast<size_t>(n_blks) * MFLASH_U_INT4_BLOCK_BYTES;
-        if (e->pf_int4_scratch_bytes < int4_bytes) {
-            if (e->d_pf_int4_scratch) { cudaFree(e->d_pf_int4_scratch); e->d_pf_int4_scratch = nullptr; e->pf_int4_scratch_bytes = 0ULL; }
-            if (cudaMalloc(reinterpret_cast<void **>(&e->d_pf_int4_scratch), int4_bytes) != cudaSuccess) return -ENOMEM;
-            e->pf_int4_scratch_bytes = int4_bytes;
-        }
-        const int32_t base_lidx = base + static_cast<int32_t>(start_blk);
-        unified_prefill_quantize_kernel<<<n_blks, 256, 0, st>>>(
-            q_idx, base_lidx, n_blks, e->max_logical_blks, e->d_fp8_lut,
-            reinterpret_cast<const uint8_t *>(static_cast<uintptr_t>(d_fp8_blks_ptr)),
-            e->d_pf_int4_scratch, e->d_logical_scales
-        );
-        const size_t sector_scratch_bytes = static_cast<size_t>(std::min<uint32_t>(n_blks + 2U, 1024U)) * MFLASH_U_SECTOR_BYTES;
-        if (ensure_pf_bounce(e, int4_bytes + sector_scratch_bytes) != 0) return -ENOMEM;
-        cudaMemcpyAsync(e->h_pf_bounce, e->d_pf_int4_scratch, int4_bytes, cudaMemcpyDeviceToHost, st);
+    const size_t nbytes = static_cast<size_t>(n_blks) * MFLASH_U_FP8_BLOCK_BYTES;
+    if (ensure_pf_bounce(e, nbytes) != 0) return -ENOMEM;
+    if (d_fp8_blks_ptr != 0ULL) {
+        cudaMemcpyAsync(e->h_pf_bounce, reinterpret_cast<const void *>(static_cast<uintptr_t>(d_fp8_blks_ptr)),
+                        nbytes, cudaMemcpyDeviceToHost, st);
         cudaStreamSynchronize(st);
+    }
 
-        uint8_t *sec_buf = e->h_pf_bounce + ((int4_bytes + 4095ULL) & ~4095ULL);
-        uint32_t i = 0U;
-        while (i < n_blks) {
-            const int32_t lidx = base_lidx + static_cast<int32_t>(i);
-            const uint32_t lba_4k = contiguous_or_alloc_lba(e, q_idx, lidx);
-            if ((lidx & 1) != 0) {
-                // Leading odd block: pair with dangling even half or pread existing sector
-                if (e->ssd_fd >= 0) {
-                    int32_t ev_l = -1;
-                    if (e->sector_pairer.has_dangling_even(req_slot, q_idx, &ev_l) && ev_l == lidx - 1) {
-                        uint8_t dummy[MFLASH_U_SECTOR_BYTES];
-                        uint32_t out_lba = 0U;
-                        e->sector_pairer.submit_decode_2k(req_slot, q_idx, lidx,
-                                                          e->h_pf_bounce + static_cast<size_t>(i) * MFLASH_U_INT4_BLOCK_BYTES,
-                                                          dummy, &out_lba, nullptr);
-                        memcpy(sec_buf, dummy, MFLASH_U_SECTOR_BYTES);
-                    } else {
-                        memset(sec_buf, 0, MFLASH_U_SECTOR_BYTES);
-                        const ssize_t r_prev = pread(e->ssd_fd, sec_buf, MFLASH_U_SECTOR_BYTES,
-                                                     static_cast<off_t>(lba_4k) * static_cast<off_t>(MFLASH_U_SECTOR_BYTES));
-                        (void)r_prev;
-                        memcpy(sec_buf + MFLASH_U_INT4_BLOCK_BYTES,
-                               e->h_pf_bounce + static_cast<size_t>(i) * MFLASH_U_INT4_BLOCK_BYTES,
-                               MFLASH_U_INT4_BLOCK_BYTES);
-                    }
-                    const ssize_t w = pwrite(e->ssd_fd, sec_buf, MFLASH_U_SECTOR_BYTES,
-                                             static_cast<off_t>(lba_4k) * static_cast<off_t>(MFLASH_U_SECTOR_BYTES));
-                    if (w != static_cast<ssize_t>(MFLASH_U_SECTOR_BYTES)) return -errno;
-                }
-                lba_layer[lidx] = lba_4k;
-                ++i;
-            } else if (i + 1U < n_blks) {
-                // Batch contiguous paired sectors up to 512 sectors (2 MiB)
-                uint32_t pairs = 0U;
-                bool wrote_extra = false;
-                uint32_t extra_lba = 0U;
-                while (i + 1U < n_blks && pairs < 512U) {
-                    const int32_t cur_l = base_lidx + static_cast<int32_t>(i);
-                    const uint32_t cur_lba = (pairs == 0U) ? lba_4k : contiguous_or_alloc_lba(e, q_idx, cur_l);
-                    if (cur_lba != lba_4k + pairs) {
-                        // Non-contiguous wrap under !use_contig: write this single paired sector separately after batch
-                        memcpy(sec_buf + static_cast<size_t>(pairs) * MFLASH_U_SECTOR_BYTES,
-                               e->h_pf_bounce + static_cast<size_t>(i) * MFLASH_U_INT4_BLOCK_BYTES,
-                               2ULL * MFLASH_U_INT4_BLOCK_BYTES);
-                        lba_layer[cur_l] = cur_lba;
-                        lba_layer[cur_l + 1] = cur_lba;
-                        extra_lba = cur_lba;
-                        wrote_extra = true;
-                        i += 2U;
-                        break;
-                    }
-                    memcpy(sec_buf + static_cast<size_t>(pairs) * MFLASH_U_SECTOR_BYTES,
-                           e->h_pf_bounce + static_cast<size_t>(i) * MFLASH_U_INT4_BLOCK_BYTES,
-                           2ULL * MFLASH_U_INT4_BLOCK_BYTES);
-                    lba_layer[cur_l] = cur_lba;
-                    lba_layer[cur_l + 1] = cur_lba;
-                    ++pairs;
-                    i += 2U;
-                }
-                if (e->ssd_fd >= 0 && pairs > 0U) {
-                    const ssize_t bytes = static_cast<ssize_t>(pairs) * static_cast<ssize_t>(MFLASH_U_SECTOR_BYTES);
-                    const ssize_t w = pwrite(e->ssd_fd, sec_buf, static_cast<size_t>(bytes),
-                                             static_cast<off_t>(lba_4k) * static_cast<off_t>(MFLASH_U_SECTOR_BYTES));
-                    if (w != bytes) return -errno;
-                }
-                if (e->ssd_fd >= 0 && wrote_extra) {
-                    const ssize_t w = pwrite(e->ssd_fd,
-                                             sec_buf + static_cast<size_t>(pairs) * MFLASH_U_SECTOR_BYTES,
-                                             MFLASH_U_SECTOR_BYTES,
-                                             static_cast<off_t>(extra_lba) * static_cast<off_t>(MFLASH_U_SECTOR_BYTES));
-                    if (w != static_cast<ssize_t>(MFLASH_U_SECTOR_BYTES)) return -errno;
-                }
-            } else {
-                // Trailing even block: zero-pad sector on NVMe AND seed Int4SectorPairer for decode partner
-                const uint8_t *ev_ptr = e->h_pf_bounce + static_cast<size_t>(i) * MFLASH_U_INT4_BLOCK_BYTES;
-                e->sector_pairer.seed_prefill_trailing_even(req_slot, q_idx, lidx, ev_ptr);
-                if (e->ssd_fd >= 0) {
-                    memcpy(sec_buf, ev_ptr, MFLASH_U_INT4_BLOCK_BYTES);
-                    memset(sec_buf + MFLASH_U_INT4_BLOCK_BYTES, 0, MFLASH_U_INT4_BLOCK_BYTES);
-                    const ssize_t w = pwrite(e->ssd_fd, sec_buf, MFLASH_U_SECTOR_BYTES,
-                                             static_cast<off_t>(lba_4k) * static_cast<off_t>(MFLASH_U_SECTOR_BYTES));
-                    if (w != static_cast<ssize_t>(MFLASH_U_SECTOR_BYTES)) return -errno;
-                }
-                lba_layer[lidx] = lba_4k;
-                ++i;
+    uint32_t done = 0U;
+    while (done < n_blks) {
+        uint32_t chunk = std::min<uint32_t>(n_blks - done, 1024U);
+        uint32_t lba0 = 0U;
+        if (use_contig) {
+            lba0 = contiguous_or_alloc_lba(e, q_idx, base + static_cast<int32_t>(start_blk + done));
+        } else {
+            if (e->ssd_cursor >= e->num_ssd_sectors) e->ssd_cursor = 0ULL;
+            if (e->ssd_cursor + chunk > e->num_ssd_sectors) {
+                chunk = static_cast<uint32_t>(e->num_ssd_sectors - e->ssd_cursor);
+                if (chunk == 0U) { e->ssd_cursor = 0ULL; continue; }
             }
+            lba0 = static_cast<uint32_t>(e->ssd_cursor);
+            e->ssd_cursor += chunk;
         }
+        if (e->ssd_fd >= 0) {
+            const ssize_t bytes = static_cast<ssize_t>(chunk) * static_cast<ssize_t>(MFLASH_U_SECTOR_BYTES);
+            const ssize_t w = pwrite(e->ssd_fd, e->h_pf_bounce + static_cast<size_t>(done) * MFLASH_U_SECTOR_BYTES,
+                                     static_cast<size_t>(bytes), static_cast<off_t>(lba0) * static_cast<off_t>(MFLASH_U_SECTOR_BYTES));
+            if (w != bytes) return -errno;
+        }
+        for (uint32_t i = 0; i < chunk; ++i) {
+            lba_layer[base + static_cast<int32_t>(start_blk + done + i)] = lba0 + i;
+        }
+        done += chunk;
+    }
 
-        if (e->dram_slots_per_layer > 0U && e->h_dram_pool != nullptr) {
-            const uint32_t i_start = (n_blks > e->dram_slots_per_layer) ? (n_blks - e->dram_slots_per_layer) : 0U;
-            for (uint32_t k = i_start; k < n_blks; ++k) {
-                const int32_t lidx = base_lidx + static_cast<int32_t>(k);
-                const int32_t gslot = e->dram_policies[q_idx].alloc_and_insert(lidx, 0U, 1U, pt_layer, nullptr);
-                if (gslot >= 0) {
-                    memcpy(e->h_dram_pool + static_cast<size_t>(gslot) * MFLASH_U_INT4_BLOCK_BYTES,
-                           e->h_pf_bounce + static_cast<size_t>(k) * MFLASH_U_INT4_BLOCK_BYTES,
-                           MFLASH_U_INT4_BLOCK_BYTES);
-                }
+    if (e->dram_slots_per_layer > 0U && e->h_dram_pool != nullptr) {
+        const uint32_t i_start = (n_blks > e->dram_slots_per_layer) ? (n_blks - e->dram_slots_per_layer) : 0U;
+        for (uint32_t i = i_start; i < n_blks; ++i) {
+            const int32_t lidx = base + static_cast<int32_t>(start_blk + i);
+            const int32_t gslot = e->dram_policies[q_idx].alloc_and_insert(lidx, 0U, 1U, pt_layer, nullptr);
+            if (gslot >= 0) {
+                memcpy(e->h_dram_pool + static_cast<size_t>(gslot) * MFLASH_U_FP8_BLOCK_BYTES,
+                       e->h_pf_bounce + static_cast<size_t>(i) * MFLASH_U_FP8_BLOCK_BYTES, MFLASH_U_FP8_BLOCK_BYTES);
             }
         }
     }
@@ -3813,7 +4492,7 @@ int mflash_u_write_prefill(
             const int32_t bid = static_cast<int32_t>(start_blk + i);
             const int32_t lidx = base + bid;
             e->dram_policies[q_idx].remove_logical(lidx, pt_layer, nullptr);
-            e->hbm_meta[gslot] = {lidx, 0U, 0ULL, 2U, static_cast<uint8_t>((bid < 16) ? 1U : 0U), {}};
+            e->hbm_meta[gslot] = {lidx, 0U, 2U, static_cast<uint8_t>((bid < 16) ? 1U : 0U), {}};
             pt_layer[lidx] = static_cast<int32_t>(gslot);
         }
         e->hbm_free_cursor[q_idx] += n_blks;
@@ -3869,27 +4548,24 @@ int mflash_u_read_selected_prefill(
     const uint32_t *lba_layer = &e->h_lba_table[static_cast<size_t>(q_idx) * static_cast<size_t>(e->max_logical_blks)];
     const int32_t *pt_layer = &e->h_page_table[static_cast<size_t>(q_idx) * static_cast<size_t>(e->max_logical_blks)];
 
-    const size_t raw_bytes = static_cast<size_t>(n_bids) * e->dram_slot_bytes;
+    const size_t raw_bytes = static_cast<size_t>(n_bids) * MFLASH_U_FP8_BLOCK_BYTES;
     if (ensure_pf_bounce(e, raw_bytes) != 0) return -ENOMEM;
 
-    struct SelMiss { uint32_t lba; uint32_t out_idx; uint32_t sub; };
+    struct SelMiss { uint32_t lba; uint32_t out_idx; };
     std::vector<SelMiss> ssd_items;
     ssd_items.reserve(n_bids);
-    std::vector<int32_t> lidxs(n_bids);
 
     for (uint32_t i = 0; i < n_bids; ++i) {
         const int32_t lidx = base + h_bids[i];
-        lidxs[i] = lidx;
         if (lidx < 0 || static_cast<uint32_t>(lidx) >= e->max_logical_blks) return -EINVAL;
         const int32_t pte = pt_layer[lidx];
         if (pte >= 0 && (pte & MFLASH_U_PTE_TIER_DRAM_BIT) != 0 && e->h_dram_pool != nullptr) {
             const uint32_t gslot = static_cast<uint32_t>(pte & MFLASH_U_PTE_SLOT_MASK);
-            memcpy(e->h_pf_bounce + static_cast<size_t>(i) * e->dram_slot_bytes,
-                   e->h_dram_pool + static_cast<size_t>(gslot) * e->dram_slot_bytes,
-                   e->dram_slot_bytes);
+            memcpy(e->h_pf_bounce + static_cast<size_t>(i) * MFLASH_U_FP8_BLOCK_BYTES,
+                   e->h_dram_pool + static_cast<size_t>(gslot) * MFLASH_U_FP8_BLOCK_BYTES,
+                   MFLASH_U_FP8_BLOCK_BYTES);
         } else {
-            const uint32_t sub = (e->payload_fmt == FMT_SYM_INT4_2K) ? (static_cast<uint32_t>(lidx) & 1U) : 0U;
-            ssd_items.push_back({lba_layer[lidx], i, sub});
+            ssd_items.push_back({lba_layer[lidx], i});
         }
     }
 
@@ -3925,9 +4601,8 @@ int mflash_u_read_selected_prefill(
             if (rc != 0) return rc;
             for (uint32_t i = 0; i < cur; ++i) {
                 const uint32_t out_idx = ssd_items[off + i].out_idx;
-                const uint8_t *src = e->h_staging + static_cast<size_t>(sec_offs[i]) * MFLASH_U_SECTOR_BYTES +
-                                     (e->payload_fmt == FMT_SYM_INT4_2K ? static_cast<size_t>(ssd_items[off + i].sub) * MFLASH_U_INT4_BLOCK_BYTES : 0ULL);
-                memcpy(e->h_pf_bounce + static_cast<size_t>(out_idx) * e->dram_slot_bytes, src, e->dram_slot_bytes);
+                const uint8_t *src = e->h_staging + static_cast<size_t>(sec_offs[i]) * MFLASH_U_SECTOR_BYTES;
+                memcpy(e->h_pf_bounce + static_cast<size_t>(out_idx) * MFLASH_U_FP8_BLOCK_BYTES, src, MFLASH_U_FP8_BLOCK_BYTES);
             }
             off += cur;
         }
@@ -3940,22 +4615,9 @@ int mflash_u_read_selected_prefill(
     }
     cudaMemcpyAsync(e->d_pf_read_scratch, e->h_pf_bounce, raw_bytes, cudaMemcpyHostToDevice, st);
 
-    if (e->payload_fmt == FMT_FP8_4K) {
-        unified_fp8_blks_to_bf16_kernel<<<n_bids, 256, 0, st>>>(
-            n_bids, e->d_fp8_lut, e->d_pf_read_scratch, reinterpret_cast<uint16_t *>(static_cast<uintptr_t>(d_out_bf16_ptr))
-        );
-    } else {
-        if (e->pf_lidx_cap < n_bids) {
-            if (e->d_pf_lidxs) { cudaFree(e->d_pf_lidxs); e->d_pf_lidxs = nullptr; e->pf_lidx_cap = 0ULL; }
-            if (cudaMalloc(reinterpret_cast<void **>(&e->d_pf_lidxs), n_bids * sizeof(int32_t)) != cudaSuccess) return -ENOMEM;
-            e->pf_lidx_cap = n_bids;
-        }
-        cudaMemcpyAsync(e->d_pf_lidxs, lidxs.data(), n_bids * sizeof(int32_t), cudaMemcpyHostToDevice, st);
-        unified_int4_blks_to_bf16_kernel<<<n_bids, 256, 0, st>>>(
-            q_idx, n_bids, e->max_logical_blks, e->d_pf_lidxs, e->d_pf_read_scratch,
-            e->d_logical_scales, reinterpret_cast<uint16_t *>(static_cast<uintptr_t>(d_out_bf16_ptr))
-        );
-    }
+    unified_fp8_blks_to_bf16_kernel<<<n_bids, 256, 0, st>>>(
+        n_bids, e->d_fp8_lut, e->d_pf_read_scratch, reinterpret_cast<uint16_t *>(static_cast<uintptr_t>(d_out_bf16_ptr))
+    );
     cudaStreamSynchronize(st);
     return 0;
 }
@@ -3976,9 +4638,22 @@ int mflash_u_prepare_decode(
     int reserve_decode_blks_per_req,
     int force_spill_mode
 ) {
-    if (!handle) return ROUTE_IDLE;
+    if (!handle) return CACHE_IDLE;
     MFlashUnifiedEngine *e = static_cast<MFlashUnifiedEngine *>(handle);
-    // Drain pending background writes without clearing seeded trailing prefill even halves.
+    if (e->h_timeout_flag) __atomic_store_n(e->h_timeout_flag, 0U, __ATOMIC_RELEASE);
+    bool prep_io_err = false;
+    auto check_cuda = [&](cudaError_t ce, const char *where) {
+        if (ce != cudaSuccess) {
+            fprintf(stderr, "mflash_u_prepare_decode CUDA error at %s: %s\n", where, cudaGetErrorString(ce));
+            prep_io_err = true;
+            if (e->h_timeout_flag) __atomic_store_n(e->h_timeout_flag, 1U, __ATOMIC_RELEASE);
+        }
+    };
+    // Ensure any in-flight GPU Doorbell flushes complete before draining Doorbells and clearing flush flags.
+    check_cuda(cudaDeviceSynchronize(), "cudaDeviceSynchronize");
+    for (uint32_t q = 0; q < e->num_qsa_layers; ++q) {
+        drain_layer_flushes(e, static_cast<int>(q), e->host_pin_seq, &e->h_doorbells[q], false);
+    }
     drain_flush_ring_only(e);
     sync_lut_if_needed(e);
 
@@ -3992,26 +4667,32 @@ int mflash_u_prepare_decode(
 
     const uint32_t spl = e->hbm_slots_per_layer;
     const int32_t reserve_tot = std::max(0, num_reqs) * std::max(0, reserve_decode_blks_per_req);
-    const bool fits_hbm = (force_spill_mode == 0) &&
-                          ((total_prefill_blks + reserve_tot) <= static_cast<int32_t>(spl)) &&
-                          (reserve_tot <= static_cast<int32_t>(e->decode_free_per_layer));
+    const bool fits_l1 = (force_spill_mode == 0) &&
+                         ((total_prefill_blks + reserve_tot) <= static_cast<int32_t>(spl)) &&
+                         (reserve_tot <= static_cast<int32_t>(e->decode_free_per_layer));
 
     const uint32_t dec_res = static_cast<uint32_t>(reserve_tot);
-    const bool can_direct_uva = (!fits_hbm) && (force_spill_mode == 0) &&
-                                (e->dram_slots_per_layer > 0U) && (e->h_dram_pool != nullptr) &&
-                                (dec_res <= std::min<uint32_t>(e->decode_free_per_layer, (spl > 256U) ? (spl - 256U) : 0U)) &&
-                                (static_cast<uint64_t>(total_prefill_blks) <= static_cast<uint64_t>(spl - dec_res) + static_cast<uint64_t>(e->dram_slots_per_layer));
+    const bool can_resident_l1_l2 = (!fits_l1) && (force_spill_mode == 0) &&
+                                    (e->dram_slots_per_layer > 0U) && (e->h_dram_pool != nullptr) &&
+                                    (dec_res <= std::min<uint32_t>(e->decode_free_per_layer, (spl > 256U) ? (spl - 256U) : 0U)) &&
+                                    (static_cast<uint64_t>(total_prefill_blks) <= static_cast<uint64_t>(spl - dec_res) + static_cast<uint64_t>(e->dram_slots_per_layer));
 
-    cudaMemcpy(e->d_req_base_blk, e->req_base_blk, MFLASH_U_MAX_BS * sizeof(int32_t), cudaMemcpyHostToDevice);
-    cudaMemset(e->d_layer_bypass, 0, e->num_qsa_layers * sizeof(uint32_t));
-    cudaMemset(e->d_layer_was_dirty, 0, e->num_qsa_layers * sizeof(uint32_t));
-    cudaMemset(e->d_flush_pending, 0, e->num_qsa_layers * sizeof(uint32_t));
-    if (e->d_p1_woke_cpu) cudaMemset(e->d_p1_woke_cpu, 0, e->num_qsa_layers * sizeof(uint32_t));
+    check_cuda(cudaMemcpy(e->d_req_base_blk, e->req_base_blk, MFLASH_U_MAX_BS * sizeof(int32_t), cudaMemcpyHostToDevice), "d_req_base_blk");
+    check_cuda(cudaMemset(e->d_layer_bypass, 0, e->num_qsa_layers * sizeof(uint32_t)), "d_layer_bypass");
+    check_cuda(cudaMemset(e->d_layer_was_dirty, 0, e->num_qsa_layers * sizeof(uint32_t)), "d_layer_was_dirty");
+    check_cuda(cudaMemset(e->d_flush_pending, 0, e->num_qsa_layers * sizeof(uint32_t)), "d_flush_pending");
+    if (e->d_verify_flush_touched) check_cuda(cudaMemset(e->d_verify_flush_touched, 0, e->num_qsa_layers * sizeof(uint32_t)), "d_verify_flush_touched");
     if (e->d_dram_touched_bits && e->touched_words > 0U) {
-        cudaMemset(e->d_dram_touched_bits, 0, static_cast<size_t>(e->num_qsa_layers) * e->touched_words * sizeof(uint32_t));
+        check_cuda(cudaMemset(e->d_dram_touched_bits, 0, static_cast<size_t>(e->num_qsa_layers) * e->touched_words * sizeof(uint32_t)), "d_dram_touched_bits");
     }
     if (e->h_dram_touched_bits && e->touched_words > 0U) {
         memset(e->h_dram_touched_bits, 0, static_cast<size_t>(e->num_qsa_layers) * e->touched_words * sizeof(uint32_t));
+    }
+    if (e->d_hbm_touched_bits && e->hbm_touched_words > 0U) {
+        check_cuda(cudaMemset(e->d_hbm_touched_bits, 0, static_cast<size_t>(e->num_qsa_layers) * e->hbm_touched_words * sizeof(uint32_t)), "d_hbm_touched_bits");
+    }
+    if (e->h_hbm_touched_bits && e->hbm_touched_words > 0U) {
+        memset(e->h_hbm_touched_bits, 0, static_cast<size_t>(e->num_qsa_layers) * e->hbm_touched_words * sizeof(uint32_t));
     }
     for (uint32_t q = 0; q < e->num_qsa_layers; ++q) {
         e->h_doorbells[q].host_pt_dirty = 0U;
@@ -4020,68 +4701,37 @@ int mflash_u_prepare_decode(
         e->delta_builders[q].reset();
     }
 
-    const bool is_int4 = (e->payload_fmt == FMT_SYM_INT4_2K);
-
-    auto upload_hbm_from_host_raw = [&](int q_idx, const std::vector<int32_t> &lidxs, const std::vector<uint32_t> &hslots, const uint8_t *host_buf) {
-        const uint32_t cnt = static_cast<uint32_t>(lidxs.size());
+    auto upload_hbm_from_host_raw = [&](const std::vector<uint32_t> &hslots, const uint8_t *host_buf) {
+        const uint32_t cnt = static_cast<uint32_t>(hslots.size());
         if (cnt == 0U) return;
-        if (!is_int4) {
-            for (uint32_t i = 0; i < cnt; ++i) {
-                cudaMemcpy(e->d_hbm_pool + static_cast<size_t>(hslots[i]) * MFLASH_U_FP8_BLOCK_BYTES,
-                           host_buf + static_cast<size_t>(i) * MFLASH_U_FP8_BLOCK_BYTES,
-                           MFLASH_U_FP8_BLOCK_BYTES, cudaMemcpyHostToDevice);
-            }
-        } else {
-            const size_t raw_b = static_cast<size_t>(cnt) * MFLASH_U_INT4_BLOCK_BYTES;
-            if (e->pf_int4_scratch_bytes < raw_b) {
-                if (e->d_pf_int4_scratch) { cudaFree(e->d_pf_int4_scratch); e->d_pf_int4_scratch = nullptr; e->pf_int4_scratch_bytes = 0ULL; }
-                if (cudaMalloc(reinterpret_cast<void **>(&e->d_pf_int4_scratch), raw_b) != cudaSuccess) return;
-                e->pf_int4_scratch_bytes = raw_b;
-            }
-            if (e->pf_lidx_cap < cnt) {
-                if (e->d_pf_lidxs) { cudaFree(e->d_pf_lidxs); e->d_pf_lidxs = nullptr; e->pf_lidx_cap = 0ULL; }
-                if (cudaMalloc(reinterpret_cast<void **>(&e->d_pf_lidxs), cnt * sizeof(int32_t)) != cudaSuccess) return;
-                e->pf_lidx_cap = cnt;
-            }
-            if (e->pf_hslots_cap < cnt) {
-                if (e->d_pf_hslots) { cudaFree(e->d_pf_hslots); e->d_pf_hslots = nullptr; e->pf_hslots_cap = 0ULL; }
-                if (cudaMalloc(reinterpret_cast<void **>(&e->d_pf_hslots), cnt * sizeof(uint32_t)) != cudaSuccess) return;
-                e->pf_hslots_cap = cnt;
-            }
-            cudaMemcpy(e->d_pf_int4_scratch, host_buf, raw_b, cudaMemcpyHostToDevice);
-            cudaMemcpy(e->d_pf_lidxs, lidxs.data(), cnt * sizeof(int32_t), cudaMemcpyHostToDevice);
-            cudaMemcpy(e->d_pf_hslots, hslots.data(), cnt * sizeof(uint32_t), cudaMemcpyHostToDevice);
-            unified_int4_to_hbm_fp8_kernel<<<cnt, 256>>>(
-                q_idx, cnt, e->max_logical_blks, e->d_pf_lidxs, e->d_pf_hslots,
-                e->d_pf_int4_scratch, e->d_logical_scales, e->d_hbm_pool
-            );
-            cudaDeviceSynchronize();
+        for (uint32_t i = 0; i < cnt; ++i) {
+            check_cuda(cudaMemcpy(e->d_hbm_pool + static_cast<size_t>(hslots[i]) * MFLASH_U_FP8_BLOCK_BYTES,
+                                  host_buf + static_cast<size_t>(i) * MFLASH_U_FP8_BLOCK_BYTES,
+                                  MFLASH_U_FP8_BLOCK_BYTES, cudaMemcpyHostToDevice), "upload_hbm_raw");
         }
     };
 
     auto load_missing_hbm_blocks = [&](int q_idx, const std::vector<MissReq> &reqs, const std::vector<int32_t> &dram_gslots) {
         if (reqs.empty()) return;
         const uint32_t nm = static_cast<uint32_t>(reqs.size());
-        std::vector<int32_t> dram_lidxs;
         std::vector<uint32_t> dram_hslots;
         std::vector<uint8_t> dram_raw;
         std::vector<MissReq> ssd_reqs;
 
         for (uint32_t i = 0; i < nm; ++i) {
             if (dram_gslots[i] >= 0 && e->h_dram_pool != nullptr) {
-                dram_lidxs.push_back(reqs[i].logical_idx);
                 dram_hslots.push_back(reqs[i].hbm_slot);
                 const size_t prev_sz = dram_raw.size();
-                dram_raw.resize(prev_sz + e->dram_slot_bytes);
+                dram_raw.resize(prev_sz + MFLASH_U_FP8_BLOCK_BYTES);
                 memcpy(dram_raw.data() + prev_sz,
-                       e->h_dram_pool + static_cast<size_t>(dram_gslots[i]) * e->dram_slot_bytes,
-                       e->dram_slot_bytes);
+                       e->h_dram_pool + static_cast<size_t>(dram_gslots[i]) * MFLASH_U_FP8_BLOCK_BYTES,
+                       MFLASH_U_FP8_BLOCK_BYTES);
             } else {
                 ssd_reqs.push_back(reqs[i]);
             }
         }
-        if (!dram_lidxs.empty()) {
-            upload_hbm_from_host_raw(q_idx, dram_lidxs, dram_hslots, dram_raw.data());
+        if (!dram_hslots.empty()) {
+            upload_hbm_from_host_raw(dram_hslots, dram_raw.data());
         }
         if (!ssd_reqs.empty()) {
             const uint32_t n_ssd = static_cast<uint32_t>(ssd_reqs.size());
@@ -4089,7 +4739,6 @@ int mflash_u_prepare_decode(
                       [](const MissReq &a, const MissReq &b) { return a.lba < b.lba; });
             const uint32_t chunk_lim = std::min<uint32_t>(static_cast<uint32_t>(MFLASH_U_MAX_MISS_PER_LAYER), 16384U);
             uint32_t off = 0U;
-            std::vector<int32_t> slidxs;
             std::vector<uint32_t> shslots;
             std::vector<uint8_t> sraw;
             while (off < n_ssd) {
@@ -4112,31 +4761,49 @@ int mflash_u_prepare_decode(
                     stg_sec += run;
                     i = j + 1U;
                 }
-                parallel_uring_read_spans(e, e->spans_tmp.data(), static_cast<uint32_t>(e->spans_tmp.size()), e->h_staging, 0U, true);
-                slidxs.resize(cur);
-                shslots.resize(cur);
-                sraw.resize(static_cast<size_t>(cur) * e->dram_slot_bytes);
-                for (uint32_t i = 0; i < cur; ++i) {
-                    slidxs[i] = ssd_reqs[off + i].logical_idx;
-                    shslots[i] = ssd_reqs[off + i].hbm_slot;
-                    const uint8_t *src = e->h_staging + static_cast<size_t>(sec_offs[i]) * MFLASH_U_SECTOR_BYTES +
-                                         (is_int4 ? static_cast<size_t>(ssd_reqs[off + i].lba_sub) * MFLASH_U_INT4_BLOCK_BYTES : 0ULL);
-                    memcpy(sraw.data() + static_cast<size_t>(i) * e->dram_slot_bytes, src, e->dram_slot_bytes);
+                const int prep_rc = parallel_uring_read_spans(e, e->spans_tmp.data(), static_cast<uint32_t>(e->spans_tmp.size()), e->h_staging, 0U, true);
+                if (prep_rc != 0) {
+                    fprintf(stderr, "mflash_u_prepare_decode io_uring read err=%d q_idx=%d\n", prep_rc, q_idx);
+                    prep_io_err = true;
+                    if (e->h_timeout_flag) __atomic_store_n(e->h_timeout_flag, 1U, __ATOMIC_RELEASE);
+                    int32_t *pt_q = &e->h_page_table[static_cast<size_t>(q_idx) * static_cast<size_t>(e->max_logical_blks)];
+                    for (uint32_t i = 0; i < cur; ++i) {
+                        const int32_t rl = ssd_reqs[off + i].logical_idx;
+                        const uint32_t hs = ssd_reqs[off + i].hbm_slot;
+                        if (rl >= 0 && static_cast<uint32_t>(rl) < e->max_logical_blks) pt_q[rl] = -1;
+                        if (hs < e->hbm_slots_total) e->hbm_meta[hs] = HbmSlotMeta{};
+                    }
+                    off += cur;
+                    continue;
                 }
-                upload_hbm_from_host_raw(q_idx, slidxs, shslots, sraw.data());
+                shslots.resize(cur);
+                sraw.resize(static_cast<size_t>(cur) * MFLASH_U_FP8_BLOCK_BYTES);
+                for (uint32_t i = 0; i < cur; ++i) {
+                    shslots[i] = ssd_reqs[off + i].hbm_slot;
+                    const uint8_t *src = e->h_staging + static_cast<size_t>(sec_offs[i]) * MFLASH_U_SECTOR_BYTES;
+                    memcpy(sraw.data() + static_cast<size_t>(i) * MFLASH_U_FP8_BLOCK_BYTES, src, MFLASH_U_FP8_BLOCK_BYTES);
+                }
+                upload_hbm_from_host_raw(shslots, sraw.data());
                 off += cur;
             }
         }
     };
 
-    memset(e->d_spec_hbm_ext, 0, sizeof(e->d_spec_hbm_ext));
-    cudaMemset(e->d_decode_free_pool, 0xFF, static_cast<size_t>(e->num_qsa_layers) * MFLASH_U_MAX_DECODE_FREE * sizeof(uint32_t));
+    check_cuda(cudaMemset(e->d_decode_free_pool, 0xFF, static_cast<size_t>(e->num_qsa_layers) * MFLASH_U_MAX_DECODE_FREE * sizeof(uint32_t)), "d_decode_free_pool");
 
-    if (fits_hbm) {
+    if (fits_l1) {
         std::vector<uint32_t> free_slots_tmp(MFLASH_U_MAX_DECODE_FREE, 0xFFFFFFFFU);
         for (uint32_t q = 0; q < e->num_qsa_layers; ++q) {
             int32_t *pt_layer = &e->h_page_table[static_cast<size_t>(q) * static_cast<size_t>(e->max_logical_blks)];
             const uint32_t *lba_layer = &e->h_lba_table[static_cast<size_t>(q) * static_cast<size_t>(e->max_logical_blks)];
+            sync_gpu_decode_allocs(e, static_cast<int>(q), e->host_pin_seq);
+            if (e->hbm_decode_pool_cnt[q] > 0U) {
+                if (e->hbm_free_cursor[q] == e->hbm_decode_pool_start[q] + e->hbm_decode_pool_cnt[q]) {
+                    e->hbm_free_cursor[q] = e->hbm_decode_pool_start[q] + e->host_decode_free_synced[q];
+                }
+                e->hbm_decode_pool_cnt[q] = 0U;
+            }
+            if (e->hbm_free_cursor[q] > spl) e->hbm_free_cursor[q] = spl;
             e->miss_reqs_tmp.clear();
             std::vector<int32_t> dram_gslots;
             for (int r = 0; r < num_reqs; ++r) {
@@ -4152,11 +4819,13 @@ int mflash_u_prepare_decode(
                             ? (pte & MFLASH_U_PTE_SLOT_MASK)
                             : -1;
                         e->dram_policies[q].remove_logical(lidx, pt_layer, nullptr);
-                        const uint32_t gslot = q * spl + (e->hbm_free_cursor[q]++);
-                        e->hbm_meta[gslot] = {lidx, 0U, 0ULL, 2U, static_cast<uint8_t>((bid < 16) ? 1U : 0U), {}};
+                        const uint32_t gslot = (e->hbm_free_cursor[q] < spl)
+                            ? (q * spl + (e->hbm_free_cursor[q]++))
+                            : hbm_clock_alloc_slot(e, static_cast<int>(q), lidx, e->host_pin_seq, 2U, static_cast<uint8_t>((bid < 16) ? 1U : 0U), false);
+                        if (gslot == 0xFFFFFFFFU) continue;
+                        e->hbm_meta[gslot] = {lidx, 0U, 2U, static_cast<uint8_t>((bid < 16) ? 1U : 0U), {}};
                         pt_layer[lidx] = static_cast<int32_t>(gslot);
-                        const uint32_t sub = is_int4 ? (static_cast<uint32_t>(lidx) & 1U) : 0U;
-                        e->miss_reqs_tmp.push_back({lba_layer[lidx], gslot, lidx, sub});
+                        e->miss_reqs_tmp.push_back({lba_layer[lidx], gslot, lidx, 0U, 0U});
                         dram_gslots.push_back(dg);
                     }
                 }
@@ -4165,21 +4834,31 @@ int mflash_u_prepare_decode(
 
             const uint32_t rem = (spl > e->hbm_free_cursor[q]) ? (spl - e->hbm_free_cursor[q]) : 0U;
             const uint32_t cnt = std::min<uint32_t>(rem, e->decode_free_per_layer);
+            e->hbm_decode_pool_start[q] = e->hbm_free_cursor[q];
+            e->hbm_decode_pool_cnt[q] = cnt;
             for (uint32_t k = 0; k < cnt; ++k) free_slots_tmp[k] = q * spl + e->hbm_free_cursor[q] + k;
-            cudaMemcpy(e->d_decode_free_pool + static_cast<size_t>(q) * MFLASH_U_MAX_DECODE_FREE,
-                       free_slots_tmp.data(), cnt * sizeof(uint32_t), cudaMemcpyHostToDevice);
+            e->hbm_free_cursor[q] += cnt;
+            check_cuda(cudaMemcpy(e->d_decode_free_pool + static_cast<size_t>(q) * MFLASH_U_MAX_DECODE_FREE,
+                                  free_slots_tmp.data(), cnt * sizeof(uint32_t), cudaMemcpyHostToDevice), "d_decode_free_pool_l1");
         }
-        cudaMemset(e->d_decode_free_head, 0, e->num_qsa_layers * sizeof(uint32_t));
-        cudaMemcpy(e->d_page_table, e->h_page_table.data(),
-                   static_cast<size_t>(e->num_qsa_layers) * e->max_logical_blks * sizeof(int32_t), cudaMemcpyHostToDevice);
-        e->prepared_route = ROUTE_HBM_ONLY;
+        check_cuda(cudaMemcpy(e->d_page_table, e->h_page_table.data(),
+                              static_cast<size_t>(e->num_qsa_layers) * e->max_logical_blks * sizeof(int32_t), cudaMemcpyHostToDevice), "d_page_table_l1");
+        if (prep_io_err || (e->h_timeout_flag && __atomic_load_n(e->h_timeout_flag, __ATOMIC_ACQUIRE) != 0U)) {
+            e->prepared_tier = CACHE_IDLE;
+            mflash_u_set_idle(handle, 1);
+            return CACHE_IDLE;
+        }
+        if (e->h_decode_free_head) memset(e->h_decode_free_head, 0, static_cast<size_t>(e->num_qsa_layers) * sizeof(uint32_t));
+        if (e->h_decode_allocs) memset(e->h_decode_allocs, 0xFF, static_cast<size_t>(e->num_qsa_layers) * MFLASH_U_MAX_DECODE_FREE * sizeof(PtDelta));
+        for (uint32_t q = 0; q < e->num_qsa_layers; ++q) e->host_decode_free_synced[q] = 0U;
+        e->prepared_tier = CACHE_RESIDENT_L1;
         mflash_u_set_idle(handle, 0);
-        return ROUTE_HBM_ONLY;
+        return CACHE_RESIDENT_L1;
     }
 
-    // Balanced Per-Request Hot-Zone HBM Population + Exclusive Tier-1 DRAM Repack
-    const uint32_t eff_spl = can_direct_uva ? (spl - dec_res) : spl;
-    const uint32_t usable_spl = can_direct_uva
+    // Balanced Per-Request Hot-Zone HBM Population + Exclusive Tier-2 DRAM Repack
+    const uint32_t eff_spl = can_resident_l1_l2 ? (spl - dec_res) : spl;
+    const uint32_t usable_spl = can_resident_l1_l2
         ? eff_spl
         : ((e->dram_slots_per_layer > 0U) ? ((spl > 512U) ? (spl - 512U) : spl) : ((spl > 64U) ? (spl - 64U) : spl));
 
@@ -4189,9 +4868,29 @@ int mflash_u_prepare_decode(
 
     for (uint32_t q = 0; q < e->num_qsa_layers; ++q) {
         int32_t *pt_layer = &e->h_page_table[static_cast<size_t>(q) * static_cast<size_t>(e->max_logical_blks)];
-        const uint32_t *lba_layer = &e->h_lba_table[static_cast<size_t>(q) * static_cast<size_t>(e->max_logical_blks)];
+        uint32_t *lba_layer = &e->h_lba_table[static_cast<size_t>(q) * static_cast<size_t>(e->max_logical_blks)];
         uint8_t *ac_layer = &e->h_access_cnt[static_cast<size_t>(q) * static_cast<size_t>(e->max_logical_blks)];
         const uint32_t *hot_layer = &e->h_prefill_hotness[static_cast<size_t>(q) * static_cast<size_t>(e->max_logical_blks)];
+
+        // Sync and persist any un-flushed GPU-direct decode blocks BEFORE clearing non-DRAM pt_layer entries
+        sync_gpu_decode_allocs(e, static_cast<int>(q), e->host_pin_seq);
+        if (e->host_decode_free_synced[q] > 0U && e->h_decode_allocs != nullptr) {
+            alignas(4096) uint8_t dec_fp8[MFLASH_U_FP8_BLOCK_BYTES];
+            const size_t base_off = static_cast<size_t>(q) * MFLASH_U_MAX_DECODE_FREE;
+            for (uint32_t di = 0U; di < e->host_decode_free_synced[q]; ++di) {
+                const PtDelta a = e->h_decode_allocs[base_off + di];
+                if (a.lidx < 0 || static_cast<uint32_t>(a.lidx) >= e->max_logical_blks || a.new_pte < 0) continue;
+                if (lba_layer[a.lidx] != 0xFFFFFFFFU) continue;
+                const uint32_t gslot = static_cast<uint32_t>(a.new_pte);
+                if (gslot >= e->hbm_slots_total) continue;
+                if (cudaMemcpy(dec_fp8, e->d_hbm_pool + static_cast<size_t>(gslot) * MFLASH_U_FP8_BLOCK_BYTES,
+                               MFLASH_U_FP8_BLOCK_BYTES, cudaMemcpyDeviceToHost) != cudaSuccess) continue;
+                const uint32_t lba = contiguous_or_alloc_lba(e, static_cast<int>(q), a.lidx);
+                enqueue_async_flush(e, lba, dec_fp8);
+                lba_layer[a.lidx] = lba;
+            }
+            drain_flush_ring_only(e);
+        }
 
         // Snapshot previous DRAM residency BEFORE clearing HBM entries in pt_layer
         std::vector<int32_t> prev_dram_gslot(e->max_logical_blks, -1);
@@ -4203,11 +4902,11 @@ int mflash_u_prepare_decode(
             }
         }
         std::fill(ac_layer, ac_layer + e->max_logical_blks, 0U);
-        clear_spec_map_for_layer(e, static_cast<int>(q));
-        e->p1_spans_tmp[q].clear();
         for (uint32_t k = 0; k < spl; ++k) e->hbm_meta[static_cast<size_t>(q) * spl + k] = HbmSlotMeta{};
         e->hbm_free_cursor[q] = 0U;
         e->hbm_clock_hand[q] = 0U;
+        e->hbm_decode_pool_start[q] = 0U;
+        e->hbm_decode_pool_cnt[q] = 0U;
 
         const uint32_t quota = (num_reqs > 0) ? (usable_spl / static_cast<uint32_t>(num_reqs)) : usable_spl;
         e->miss_reqs_tmp.clear();
@@ -4287,11 +4986,10 @@ int mflash_u_prepare_decode(
                 const uint32_t gslot = q * spl + (e->hbm_free_cursor[q]++);
                 const uint8_t freq = (bid < n_sink) ? 3U : ((bid >= tail_start || (has_hot && hot_layer[lidx] > 0U)) ? 2U : 1U);
                 const uint8_t pin = (bid < 16) ? 1U : 0U;
-                e->hbm_meta[gslot] = {lidx, 0U, 0ULL, freq, pin, {}};
+                e->hbm_meta[gslot] = {lidx, 0U, freq, pin, {}};
                 pt_layer[lidx] = static_cast<int32_t>(gslot);
                 ac_layer[lidx] = 2U;
-                const uint32_t sub = is_int4 ? (static_cast<uint32_t>(lidx) & 1U) : 0U;
-                e->miss_reqs_tmp.push_back({lba_layer[lidx], gslot, lidx, sub});
+                e->miss_reqs_tmp.push_back({lba_layer[lidx], gslot, lidx, 0U, 0U});
                 hbm_dram_gslots.push_back(dg);
             }
             if (has_hot) {
@@ -4304,7 +5002,7 @@ int mflash_u_prepare_decode(
 
         load_missing_hbm_blocks(static_cast<int>(q), e->miss_reqs_tmp, hbm_dram_gslots);
 
-        // Backfill freed Tier-1 DRAM slots sequentially from SSD so HBM U DRAM maximizes coverage
+        // Backfill freed Tier-2 DRAM slots sequentially from SSD so HBM U DRAM maximizes coverage
         if (e->dram_slots_per_layer > 0U && e->h_dram_pool != nullptr) {
             e->host_pin_seq += 1U;
             if (e->host_pin_seq == 0U) e->host_pin_seq = 1U;
@@ -4325,8 +5023,7 @@ int mflash_u_prepare_decode(
                         e->dram_policies[q].alloc_and_insert(lidx, keep_pin, 1U, pt_layer, nullptr);
                         ++active_in_dram;
                     } else {
-                        const uint32_t sub = is_int4 ? (static_cast<uint32_t>(lidx) & 1U) : 0U;
-                        dram_fill_reqs.push_back({lba_layer[lidx], 0U, lidx, sub});
+                        dram_fill_reqs.push_back({lba_layer[lidx], 0U, lidx, 0U, 0U});
                     }
                 }
             }
@@ -4386,15 +5083,21 @@ int mflash_u_prepare_decode(
                         stg_sec += run;
                         i = j + 1U;
                     }
-                    parallel_uring_read_spans(e, e->spans_tmp.data(), static_cast<uint32_t>(e->spans_tmp.size()), e->h_staging, 0U, true);
+                    const int dram_rc = parallel_uring_read_spans(e, e->spans_tmp.data(), static_cast<uint32_t>(e->spans_tmp.size()), e->h_staging, 0U, true);
+                    if (dram_rc != 0) {
+                        fprintf(stderr, "mflash_u_prepare_decode dram backfill err=%d q=%u\n", dram_rc, q);
+                        prep_io_err = true;
+                        if (e->h_timeout_flag) __atomic_store_n(e->h_timeout_flag, 1U, __ATOMIC_RELEASE);
+                        off += cur;
+                        continue;
+                    }
                     for (uint32_t i = 0; i < cur; ++i) {
                         const int32_t lidx = dram_fill_reqs[off + i].logical_idx;
                         if (pt_layer[lidx] < 0) {
                             const int32_t gslot = e->dram_policies[q].alloc_and_insert(lidx, keep_pin, 1U, pt_layer, nullptr);
                             if (gslot >= 0) {
-                                const uint8_t *src = e->h_staging + static_cast<size_t>(sec_offs[i]) * MFLASH_U_SECTOR_BYTES +
-                                                     (is_int4 ? static_cast<size_t>(dram_fill_reqs[off + i].lba_sub) * MFLASH_U_INT4_BLOCK_BYTES : 0ULL);
-                                memcpy(e->h_dram_pool + static_cast<size_t>(gslot) * e->dram_slot_bytes, src, e->dram_slot_bytes);
+                                const uint8_t *src = e->h_staging + static_cast<size_t>(sec_offs[i]) * MFLASH_U_SECTOR_BYTES;
+                                memcpy(e->h_dram_pool + static_cast<size_t>(gslot) * MFLASH_U_FP8_BLOCK_BYTES, src, MFLASH_U_FP8_BLOCK_BYTES);
                             }
                         }
                     }
@@ -4403,25 +5106,25 @@ int mflash_u_prepare_decode(
             }
         }
 
-        if (can_direct_uva && dec_res > 0U) {
+        if (can_resident_l1_l2 && dec_res > 0U) {
             for (uint32_t k = 0; k < dec_res; ++k) m5_free_tmp[k] = q * spl + eff_spl + k;
-            cudaMemcpy(e->d_decode_free_pool + static_cast<size_t>(q) * MFLASH_U_MAX_DECODE_FREE,
-                       m5_free_tmp.data(), dec_res * sizeof(uint32_t), cudaMemcpyHostToDevice);
+            check_cuda(cudaMemcpy(e->d_decode_free_pool + static_cast<size_t>(q) * MFLASH_U_MAX_DECODE_FREE,
+                                  m5_free_tmp.data(), dec_res * sizeof(uint32_t), cudaMemcpyHostToDevice), "d_decode_free_pool_l1_l2");
         }
     }
 
-    bool actually_direct_uva = can_direct_uva;
-    if (actually_direct_uva) {
-        for (uint32_t q = 0; q < e->num_qsa_layers && actually_direct_uva; ++q) {
+    bool actually_resident_l1_l2 = can_resident_l1_l2;
+    if (actually_resident_l1_l2) {
+        for (uint32_t q = 0; q < e->num_qsa_layers && actually_resident_l1_l2; ++q) {
             const int32_t *pt_layer = &e->h_page_table[static_cast<size_t>(q) * static_cast<size_t>(e->max_logical_blks)];
-            for (int r = 0; r < num_reqs && actually_direct_uva; ++r) {
+            for (int r = 0; r < num_reqs && actually_resident_l1_l2; ++r) {
                 const int32_t rs = active_req_slots[r];
                 if (rs <= 0 || static_cast<uint32_t>(rs) >= e->max_bs) continue;
                 const int32_t nblks = e->req_prefill_blks[rs];
                 const int32_t base = e->req_base_blk[rs];
                 for (int32_t bid = 0; bid < nblks; ++bid) {
                     if (pt_layer[base + bid] < 0) {
-                        actually_direct_uva = false;
+                        actually_resident_l1_l2 = false;
                         break;
                     }
                 }
@@ -4429,26 +5132,32 @@ int mflash_u_prepare_decode(
         }
     }
 
-    if (e->d_spec_slot) cudaMemset(e->d_spec_slot, 0xFF, static_cast<size_t>(e->num_qsa_layers) * e->max_logical_blks * sizeof(int32_t));
-    if (e->d_spec_prev_lidx && e->spec_hbm_slots_per_bank > 0U) {
-        cudaMemset(e->d_spec_prev_lidx, 0xFF, static_cast<size_t>(e->num_qsa_layers) * e->spec_hbm_slots_per_bank * sizeof(int32_t));
+    check_cuda(cudaMemcpy(e->d_page_table, e->h_page_table.data(),
+                          static_cast<size_t>(e->num_qsa_layers) * e->max_logical_blks * sizeof(int32_t), cudaMemcpyHostToDevice), "d_page_table_main");
+    if (prep_io_err || (e->h_timeout_flag && __atomic_load_n(e->h_timeout_flag, __ATOMIC_ACQUIRE) != 0U)) {
+        e->prepared_tier = CACHE_IDLE;
+        mflash_u_set_idle(handle, 1);
+        return CACHE_IDLE;
     }
-    if (e->d_cur_spec_mc) cudaMemset(e->d_cur_spec_mc, 0, e->num_qsa_layers * sizeof(uint32_t));
-    if (e->d_p1_dram_cnt) cudaMemset(e->d_p1_dram_cnt, 0, e->num_qsa_layers * sizeof(uint32_t));
-    if (e->d_p1_ssd_cnt) cudaMemset(e->d_p1_ssd_cnt, 0, e->num_qsa_layers * sizeof(uint32_t));
-    if (e->d_p1_woke_cpu) cudaMemset(e->d_p1_woke_cpu, 0, e->num_qsa_layers * sizeof(uint32_t));
-    cudaMemcpy(e->d_page_table, e->h_page_table.data(),
-               static_cast<size_t>(e->num_qsa_layers) * e->max_logical_blks * sizeof(int32_t), cudaMemcpyHostToDevice);
-    if (actually_direct_uva) {
-        cudaMemset(e->d_decode_free_head, 0, e->num_qsa_layers * sizeof(uint32_t));
-        e->prepared_route = ROUTE_DIRECT_UVA;
+    if (actually_resident_l1_l2) {
+        if (e->h_decode_free_head) memset(e->h_decode_free_head, 0, static_cast<size_t>(e->num_qsa_layers) * sizeof(uint32_t));
+        if (e->h_decode_allocs) memset(e->h_decode_allocs, 0xFF, static_cast<size_t>(e->num_qsa_layers) * MFLASH_U_MAX_DECODE_FREE * sizeof(PtDelta));
+        for (uint32_t q = 0; q < e->num_qsa_layers; ++q) {
+            e->host_decode_free_synced[q] = 0U;
+            if (dec_res > 0U) {
+                e->hbm_decode_pool_start[q] = eff_spl;
+                e->hbm_decode_pool_cnt[q] = dec_res;
+                e->hbm_free_cursor[q] = spl;
+            }
+        }
+        e->prepared_tier = CACHE_RESIDENT_L1_L2;
         mflash_u_set_idle(handle, 0);
-        return ROUTE_DIRECT_UVA;
+        return CACHE_RESIDENT_L1_L2;
     }
 
-    e->prepared_route = ROUTE_TRITIER_SPILL;
+    e->prepared_tier = CACHE_SPILL_NVME;
     mflash_u_set_idle(handle, 0);
-    return ROUTE_TRITIER_SPILL;
+    return CACHE_SPILL_NVME;
 }
 
 void mflash_u_apply_residency_bias(
@@ -4456,7 +5165,6 @@ void mflash_u_apply_residency_bias(
     int q_idx,
     int bs,
     int num_cands,
-    int is_spec,
     uint64_t d_scores_ptr,
     uint64_t d_cand_bids_ptr,
     uint64_t d_req_slots_ptr,
@@ -4466,17 +5174,9 @@ void mflash_u_apply_residency_bias(
     if (!handle || bs <= 0 || num_cands <= 0 || d_scores_ptr == 0ULL) return;
     MFlashUnifiedEngine *e = static_cast<MFlashUnifiedEngine *>(handle);
     if (q_idx < 0 || static_cast<uint32_t>(q_idx) >= e->num_qsa_layers) return;
-
-    // Phase 2 M1 Convention #2 + Anti-Regression Invariant #3:
-    //  - is_spec == 0: ONLY active for SEL_LOOKAHEAD_SINGLE (PROFILE_EXACT Layer L MUST stay unbiased!)
-    //  - is_spec == 1: ONLY active for SEL_EXACT_TWOPASS Pure-NVMe (dram_slots_per_layer == 0)
-    const float *d_bias = nullptr;
-    if (is_spec == 0) {
-        if (e->sel_mode != SEL_LOOKAHEAD_SINGLE) return;
-        d_bias = e->d_residency_bias;
-    } else {
-        if (e->sel_mode != SEL_EXACT_TWOPASS || e->dram_slots_per_layer > 0U || e->spec_hbm_slots_per_bank == 0U) return;
-        d_bias = e->d_spec_bonus_scale;
+    if (bs > static_cast<int>(e->max_bs)) {
+        fprintf(stderr, "mflash_u_apply_residency_bias bs=%d > max_bs=%u\n", bs, e->max_bs);
+        return;
     }
 
     cudaStream_t st = reinterpret_cast<cudaStream_t>(static_cast<uintptr_t>(stream_ptr));
@@ -4492,110 +5192,22 @@ void mflash_u_apply_residency_bias(
     if (n_chunks > 1) {
         const dim3 grid(static_cast<unsigned>(bs), static_cast<unsigned>(n_chunks), 1U);
         unified_residency_bias_reduce_kernel<<<grid, 256, 0, st>>>(
-            bs, num_cands, n_chunks, is_spec,
-            d_bias, d_req_slots, e->d_req_base_blk, d_seq_lens, d_cand_bids,
+            bs, num_cands, n_chunks,
+            e->d_residency_bias, d_req_slots, e->d_req_base_blk, d_seq_lens, d_cand_bids,
             d_scores, e->d_bias_partial_sum, e->d_bias_partial_cnt
         );
         unified_residency_bias_apply_kernel<<<grid, 256, 0, st>>>(
-            q_idx, bs, num_cands, n_chunks, is_spec, e->max_logical_blks,
-            d_bias, e->d_page_table, e->d_req_base_blk, d_req_slots, d_seq_lens, d_cand_bids,
+            q_idx, bs, num_cands, n_chunks, e->max_logical_blks,
+            e->d_residency_bias, e->d_page_table, e->d_req_base_blk, d_req_slots, d_seq_lens, d_cand_bids,
             e->d_bias_partial_sum, e->d_bias_partial_cnt, d_scores
         );
     } else {
         unified_add_residency_bias_kernel<<<static_cast<unsigned>(bs), 256, 0, st>>>(
-            q_idx, bs, num_cands, is_spec, e->max_logical_blks,
-            d_bias, e->d_page_table, e->d_req_base_blk,
+            q_idx, bs, num_cands, e->max_logical_blks,
+            e->d_residency_bias, e->d_page_table, e->d_req_base_blk,
             d_req_slots, d_seq_lens, d_cand_bids, d_scores
         );
     }
-}
-
-void mflash_u_post_phase1(
-    void *handle,
-    int q_idx,
-    int bs,
-    int k_stride,
-    int logits_stride,
-    uint64_t d_blk_ids_ptr,
-    uint64_t d_logits_ptr,
-    uint64_t d_comp_lens_ptr,
-    uint64_t d_req_slots_ptr,
-    uint64_t d_seq_lens_ptr,
-    uint64_t d_hbm_spec_out_ptr,
-    uint64_t s_main_ptr,
-    uint64_t s_uva_ptr
-) {
-    if (!handle || bs <= 0) return;
-    MFlashUnifiedEngine *e = static_cast<MFlashUnifiedEngine *>(handle);
-    if (q_idx < 0 || static_cast<uint32_t>(q_idx) >= e->num_qsa_layers) return;
-    if (e->sel_mode != SEL_EXACT_TWOPASS || e->spec_hbm_slots_per_bank == 0U || e->d_spec_hbm == nullptr) return;
-
-    sync_lut_if_needed(e);
-    cudaStream_t s_main = reinterpret_cast<cudaStream_t>(static_cast<uintptr_t>(s_main_ptr));
-    cudaStream_t s_uva = (s_uva_ptr != 0ULL) ? reinterpret_cast<cudaStream_t>(static_cast<uintptr_t>(s_uva_ptr)) : e->s_uva;
-
-    const int bank = q_idx & 1;
-    // Phase 2 M1 Convention #3: d_hbm_spec_out_ptr == 0 uses internal d_spec_hbm double buffer
-    uint8_t *d_spec_ext = (d_hbm_spec_out_ptr != 0ULL)
-        ? reinterpret_cast<uint8_t *>(static_cast<uintptr_t>(d_hbm_spec_out_ptr))
-        : nullptr;
-    e->d_spec_hbm_ext[q_idx] = d_spec_ext;
-    uint8_t *d_spec_hbm_bank = (d_spec_ext != nullptr)
-        ? d_spec_ext
-        : (e->d_spec_hbm + static_cast<size_t>(bank) * e->spec_hbm_slots_per_bank * MFLASH_U_FP8_BLOCK_BYTES);
-    const uint4 *d_spec_stg_bank = reinterpret_cast<const uint4 *>(
-        e->d_spec_staging + static_cast<size_t>(bank) * e->spec_hbm_slots_per_bank * MFLASH_U_SECTOR_BYTES);
-
-    unified_p1_clear_kernel<<<1, 256, 0, s_main>>>(
-        q_idx, e->max_logical_blks, e->spec_hbm_slots_per_bank, e->d_mode,
-        e->d_p1_dram_cnt, e->d_p1_ssd_cnt, e->d_p1_woke_cpu,
-        e->d_cur_spec_mc, e->d_spec_prev_lidx, e->d_spec_slot
-    );
-
-    unified_p1_select_and_route_kernel<<<static_cast<unsigned>(bs), MFLASH_U_TOPK_BLKS, 0, s_main>>>(
-        q_idx, bs, k_stride, logits_stride, e->max_logical_blks, e->spec_hbm_slots_per_bank, e->dram_slots_per_layer,
-        e->d_mode, e->d_k_pre, e->d_spec_bonus_scale, e->d_page_table, e->d_req_base_blk,
-        reinterpret_cast<const int32_t *>(static_cast<uintptr_t>(d_req_slots_ptr)),
-        reinterpret_cast<const float *>(static_cast<uintptr_t>(d_logits_ptr)),
-        reinterpret_cast<const int32_t *>(static_cast<uintptr_t>(d_blk_ids_ptr)),
-        reinterpret_cast<const int32_t *>(static_cast<uintptr_t>(d_comp_lens_ptr)),
-        reinterpret_cast<const int32_t *>(static_cast<uintptr_t>(d_seq_lens_ptr)),
-        e->d_dram_touched_bits, e->d_spec_slot, e->d_spec_prev_lidx, e->d_cur_spec_mc,
-        e->d_p1_dram_cnt, e->d_p1_ssd_cnt,
-        e->d_p1_dram_worklist,
-        e->d_doorbells
-    );
-
-    unified_p1_ring_doorbell_kernel<<<1, 256, 0, s_main>>>(
-        q_idx, bs, e->spec_hbm_slots_per_bank, e->d_mode, e->d_k_pre,
-        e->d_p1_dram_cnt, e->d_p1_ssd_cnt, e->d_p1_woke_cpu,
-        reinterpret_cast<const int32_t *>(static_cast<uintptr_t>(d_req_slots_ptr)),
-        reinterpret_cast<const int32_t *>(static_cast<uintptr_t>(d_seq_lens_ptr)),
-        e->d_spec_layer_seq, e->d_doorbells
-    );
-
-    // Fork s_uva asynchronously for Phase 1 DRAM->d_spec_hbm direct copy + NVMe staging scatter
-    cudaEventRecord(e->ev_p1_start[q_idx], s_main);
-    cudaStreamWaitEvent(s_uva, e->ev_p1_start[q_idx], 0);
-
-    if (e->dram_slots_per_layer > 0U && e->d_dram_pool != nullptr) {
-        unified_uva_gather_kernel<FMT_FP8_4K><<<e->uva_ctas, 256, 0, s_uva>>>(
-            q_idx, 0, e->max_logical_blks, e->d_fp8_lut,
-            e->d_p1_dram_cnt + q_idx,
-            e->d_p1_dram_worklist + static_cast<size_t>(q_idx) * e->spec_hbm_slots_per_bank,
-            e->d_dram_pool, nullptr, d_spec_hbm_bank, nullptr, nullptr
-        );
-    }
-
-    unified_p1_wait_cpu_kernel<<<1, 1, 0, s_uva>>>(
-        q_idx, e->spec_hbm_slots_per_bank, e->d_mode, e->d_p1_woke_cpu,
-        e->d_spec_layer_seq, e->d_doorbells, e->d_cur_spec_mc, e->d_timeout_flag
-    );
-    unified_p1_scatter_staging_kernel<<<256, 256, 0, s_uva>>>(
-        q_idx, e->spec_hbm_slots_per_bank, e->d_mode, e->d_p1_woke_cpu,
-        e->d_cur_spec_mc, e->d_doorbells, d_spec_stg_bank, reinterpret_cast<uint4 *>(d_spec_hbm_bank)
-    );
-    cudaEventRecord(e->ev_p1_done[q_idx], s_uva);
 }
 
 void mflash_u_post_layer(
@@ -4612,31 +5224,34 @@ void mflash_u_post_layer(
     if (!handle || bs <= 0) return;
     MFlashUnifiedEngine *e = static_cast<MFlashUnifiedEngine *>(handle);
     if (q_idx < 0 || static_cast<uint32_t>(q_idx) >= e->num_qsa_layers) return;
+    if (bs > static_cast<int>(e->max_bs)) {
+        fprintf(stderr, "mflash_u_post_layer bs=%d > max_bs=%u\n", bs, e->max_bs);
+        return;
+    }
+    if (k_stride <= 0 || k_stride > static_cast<int>(MFLASH_U_TOPK_BLKS)) {
+        fprintf(stderr, "mflash_u_post_layer invalid k_stride=%d (max=%d)\n", k_stride, MFLASH_U_TOPK_BLKS);
+        return;
+    }
     (void)s_uva_ptr;
 
     cudaStream_t s_main = reinterpret_cast<cudaStream_t>(static_cast<uintptr_t>(s_main_ptr));
-    cudaStream_t s_uva = (s_uva_ptr != 0ULL) ? reinterpret_cast<cudaStream_t>(static_cast<uintptr_t>(s_uva_ptr)) : e->s_uva;
     const int32_t *d_bids = reinterpret_cast<const int32_t *>(static_cast<uintptr_t>(d_blk_ids_ptr));
     const int32_t *d_reqs = reinterpret_cast<const int32_t *>(static_cast<uintptr_t>(d_req_slots_ptr));
     const int32_t *d_seqs = reinterpret_cast<const int32_t *>(static_cast<uintptr_t>(d_seq_lens_ptr));
 
-    const bool la_fp8_staged = (e->sel_mode == SEL_LOOKAHEAD_SINGLE && e->payload_fmt == FMT_FP8_4K &&
-                                e->dram_slots_per_layer > 0U && e->d_spec_hbm != nullptr && e->spec_hbm_slots_per_bank > 0U);
-    const uint32_t total_la_hbm_slots = la_fp8_staged ? (2U * e->spec_hbm_slots_per_bank) : 0U;
-
     unified_reset_layer_work_kernel<<<1, 1, 0, s_main>>>(
         q_idx, e->d_dram_work_count, e->d_nvme_miss_count,
-        e->d_tmp_hbm_cnt, e->d_tmp_dram_cnt, e->d_tmp_spec_cnt
+        e->d_tmp_hbm_cnt, e->d_tmp_dram_cnt, e->d_compact
     );
 
     unified_classify_and_route_kernel<<<static_cast<unsigned>(bs), 256, 0, s_main>>>(
-        q_idx, bs, k_stride, static_cast<int>(e->sel_mode), e->max_logical_blks, e->dram_slots_per_layer,
-        total_la_hbm_slots,
-        e->d_mode, d_bids, d_reqs, d_seqs, e->d_req_base_blk, e->d_page_table, e->d_spec_slot,
-        e->d_layer_blk_ids, e->d_dram_touched_bits, e->d_cur_valid_counts,
+        q_idx, bs, k_stride, e->max_logical_blks,
+        e->dram_slots_per_layer, e->hbm_slots_per_layer,
+        e->d_mode, d_bids, d_reqs, d_seqs, e->d_req_base_blk, e->d_page_table,
+        e->d_layer_blk_ids, e->d_dram_touched_bits, e->d_hbm_touched_bits, e->d_cur_valid_counts,
         e->d_cur_resolved_slots, e->d_cur_resolved_lidxs,
         e->d_dram_worklist, e->d_dram_work_count, e->d_nvme_miss_count,
-        e->d_tmp_hbm_cnt, e->d_tmp_dram_cnt, e->d_tmp_spec_cnt
+        e->d_tmp_hbm_cnt, e->d_tmp_dram_cnt, e->d_compact
     );
 
     uint32_t *d_tbits_l = (e->d_dram_touched_bits != nullptr && e->touched_words > 0U)
@@ -4645,27 +5260,23 @@ void mflash_u_post_layer(
     uint32_t *h_tbits_l = (e->d_host_dram_touched_bits != nullptr && e->touched_words > 0U)
         ? (e->d_host_dram_touched_bits + static_cast<size_t>(q_idx) * e->touched_words)
         : nullptr;
+    uint32_t *d_hbits_l = (e->d_hbm_touched_bits != nullptr && e->hbm_touched_words > 0U)
+        ? (e->d_hbm_touched_bits + static_cast<size_t>(q_idx) * e->hbm_touched_words)
+        : nullptr;
+    uint32_t *h_hbits_l = (e->d_host_hbm_touched_bits != nullptr && e->hbm_touched_words > 0U)
+        ? (e->d_host_hbm_touched_bits + static_cast<size_t>(q_idx) * e->hbm_touched_words)
+        : nullptr;
 
     unified_ring_doorbell_and_flush_bitmap_kernel<<<1, 256, 0, s_main>>>(
-        q_idx, bs, e->touched_words, e->d_mode, e->d_nvme_miss_count, e->d_flush_pending, e->d_p1_woke_cpu,
-        d_tbits_l, h_tbits_l, e->d_layer_blk_ids, d_reqs, d_seqs,
+        q_idx, bs, e->dram_slots_per_layer,
+        e->touched_words, e->hbm_touched_words,
+        e->d_mode, e->d_nvme_miss_count, e->d_flush_pending,
+        d_tbits_l, h_tbits_l, d_hbits_l, h_hbits_l, e->d_layer_blk_ids, d_reqs, d_seqs,
         e->d_layer_seq, e->d_doorbells, e->d_layer_bypass, e->d_layer_was_dirty,
-        e->d_tmp_hbm_cnt, e->d_tmp_dram_cnt, e->d_tmp_spec_cnt,
-        e->d_stat_hbm_hits, e->d_stat_dram_hits, e->d_stat_spec_hits, e->d_stat_gpu_bypass_steps
+        e->d_tmp_hbm_cnt, e->d_tmp_dram_cnt,
+        e->d_stat_hbm_hits, e->d_stat_dram_hits, e->d_stat_gpu_bypass_steps,
+        e->d_compact
     );
-
-    // L-3 async 256-CTA s_uva FP8 staging for PROFILE_APPROX_FP8 (hidden behind 3 GDN+MoE layers)
-    if (la_fp8_staged) {
-        cudaEventRecord(e->ev_p2_uva_start[q_idx], s_main);
-        cudaStreamWaitEvent(s_uva, e->ev_p2_uva_start[q_idx], 0);
-        unified_filter_uva_work_if_dirty_kernel<<<1, 1, 0, s_uva>>>(q_idx, e->d_layer_was_dirty, e->d_dram_work_count);
-        unified_uva_gather_kernel<FMT_FP8_4K><<<e->uva_ctas, 256, 0, s_uva>>>(
-            q_idx, 0, e->max_logical_blks, e->d_fp8_lut,
-            e->d_dram_work_count, e->d_dram_worklist, e->d_dram_pool,
-            nullptr, e->d_spec_hbm, nullptr, nullptr
-        );
-        cudaEventRecord(e->ev_p2_uva_done[q_idx], s_uva);
-    }
 }
 
 void mflash_u_finish_and_pack(
@@ -4673,7 +5284,6 @@ void mflash_u_finish_and_pack(
     int q_idx,
     int bs,
     int stride,
-    int spec_fork_enabled,
     uint64_t d_k_new_ptr,
     uint64_t d_v_new_ptr,
     uint64_t d_req_slots_ptr,
@@ -4687,106 +5297,65 @@ void mflash_u_finish_and_pack(
     if (!handle || bs <= 0) return;
     MFlashUnifiedEngine *e = static_cast<MFlashUnifiedEngine *>(handle);
     if (q_idx < 0 || static_cast<uint32_t>(q_idx) >= e->num_qsa_layers) return;
+    if (bs > static_cast<int>(e->max_bs)) {
+        fprintf(stderr, "mflash_u_finish_and_pack bs=%d > max_bs=%u\n", bs, e->max_bs);
+        return;
+    }
 
     sync_lut_if_needed(e);
     cudaStream_t s_main = reinterpret_cast<cudaStream_t>(static_cast<uintptr_t>(s_main_ptr));
     cudaStream_t s_uva = (s_uva_ptr != 0ULL) ? reinterpret_cast<cudaStream_t>(static_cast<uintptr_t>(s_uva_ptr)) : e->s_uva;
 
-    const bool la_fp8_staged = (e->sel_mode == SEL_LOOKAHEAD_SINGLE && e->payload_fmt == FMT_FP8_4K &&
-                                e->dram_slots_per_layer > 0U && e->d_spec_hbm != nullptr && e->spec_hbm_slots_per_bank > 0U);
     const bool use_p2_uva = (e->dram_slots_per_layer > 0U && e->d_dram_pool != nullptr);
-    if (spec_fork_enabled == 0) {
-        e->d_spec_hbm_ext[q_idx] = nullptr;
-    }
     const int bank = q_idx & 1;
     const uint8_t *d_st_bank = e->d_staging + static_cast<size_t>(bank) * MFLASH_U_MAX_MISS_PER_LAYER * MFLASH_U_SECTOR_BYTES;
-    const uint8_t *d_spec_hbm_bank = la_fp8_staged
-        ? e->d_spec_hbm
-        : ((e->d_spec_hbm_ext[q_idx] != nullptr)
-            ? e->d_spec_hbm_ext[q_idx]
-            : ((e->d_spec_hbm != nullptr)
-                ? (e->d_spec_hbm + static_cast<size_t>(bank) * e->spec_hbm_slots_per_bank * MFLASH_U_FP8_BLOCK_BYTES)
-                : nullptr));
     uint16_t *packed_k = reinterpret_cast<uint16_t *>(static_cast<uintptr_t>(d_packed_k_ptr));
     uint16_t *packed_v = reinterpret_cast<uint16_t *>(static_cast<uintptr_t>(d_packed_v_ptr));
     const int32_t *d_reqs = reinterpret_cast<const int32_t *>(static_cast<uintptr_t>(d_req_slots_ptr));
     const int32_t *d_seqs = reinterpret_cast<const int32_t *>(static_cast<uintptr_t>(d_seq_lens_ptr));
 
-    // Phase 2 M1 Convention #3: guard Dual CUDA Graph against dangling wait on Phase 1 event
-    if (spec_fork_enabled != 0 && e->sel_mode == SEL_EXACT_TWOPASS && e->spec_hbm_slots_per_bank > 0U && e->d_spec_hbm != nullptr) {
-        cudaStreamWaitEvent(s_main, e->ev_p1_done[q_idx], 0);
-    }
-    // Join L-3 async s_uva FP8 staging (already hidden behind 3 GDN+MoE layers) into s_main
-    if (la_fp8_staged) {
-        cudaStreamWaitEvent(s_main, e->ev_p2_uva_done[q_idx], 0);
-    }
-
-    // Fork 256-CTA Direct-UVA Gather asynchronously on s_uva (only when Tier-1 DRAM is active)
+    // Fork 256-CTA Direct-UVA Gather asynchronously on s_uva (only when Tier-2 DRAM is active)
     if (use_p2_uva) {
         cudaEventRecord(e->ev_p2_uva_start[q_idx], s_main);
         cudaStreamWaitEvent(s_uva, e->ev_p2_uva_start[q_idx], 0);
         unified_filter_uva_work_if_dirty_kernel<<<1, 1, 0, s_uva>>>(q_idx, e->d_layer_was_dirty, e->d_dram_work_count);
-        if (e->payload_fmt == FMT_FP8_4K) {
-            unified_uva_gather_kernel<FMT_FP8_4K><<<e->uva_ctas, 256, 0, s_uva>>>(
-                q_idx, stride, e->max_logical_blks, e->d_fp8_lut,
-                e->d_dram_work_count, e->d_dram_worklist, e->d_dram_pool,
-                nullptr, nullptr, packed_k, packed_v
-            );
-        } else {
-            unified_uva_gather_kernel<FMT_SYM_INT4_2K><<<e->uva_ctas, 256, 0, s_uva>>>(
-                q_idx, stride, e->max_logical_blks, e->d_fp8_lut,
-                e->d_dram_work_count, e->d_dram_worklist, e->d_dram_pool,
-                e->d_logical_scales, nullptr, packed_k, packed_v
-            );
-        }
+        unified_uva_gather_kernel<<<e->uva_ctas, 256, 0, s_uva>>>(
+            e->d_fp8_lut,
+            e->d_dram_work_count, e->d_dram_worklist, e->d_dram_pool,
+            nullptr, packed_k, packed_v, stride
+        );
         cudaEventRecord(e->ev_p2_uva_done[q_idx], s_uva);
     }
 
     // Parallel on s_main: wait CPU ready (if not bypassed) + patch PtDelta + scatter HBM + pack HBM/Staging/Tail
     unified_wait_and_patch_pt_kernel<<<static_cast<unsigned>(bs), 256, 0, s_main>>>(
-        q_idx, bs, e->max_logical_blks, la_fp8_staged ? 1 : 0, e->d_mode, e->d_layer_bypass, e->d_layer_was_dirty, e->d_layer_seq, e->d_doorbells,
+        q_idx, bs, e->max_logical_blks, e->d_mode, e->d_layer_bypass, e->d_layer_seq, e->d_doorbells,
         e->d_wait_ns, e->d_steps, e->d_timeout_flag,
         e->d_cur_miss_count, e->d_cur_valid_counts,
         e->d_cur_miss_dst, e->d_cur_miss_src, e->d_cur_resolved_slots,
-        e->d_page_table, e->d_flush_pending
+        e->d_page_table, e->d_flush_pending, e->d_compact
     );
 
     unified_scatter_to_hbm_kernel<<<1024, 256, 0, s_main>>>(
         e->d_mode, e->d_timeout_flag, e->d_cur_miss_count, e->d_cur_miss_dst, e->d_cur_miss_src,
         reinterpret_cast<const uint4 *>(d_st_bank),
         reinterpret_cast<const uint4 *>(e->d_dram_pool),
-        reinterpret_cast<const uint4 *>(d_spec_hbm_bank),
         reinterpret_cast<uint4 *>(e->d_hbm_pool)
     );
 
     const dim3 grid(static_cast<unsigned>(bs), static_cast<unsigned>(MFLASH_U_TOPK_BLKS + 1), 1U);
-    if (e->payload_fmt == FMT_FP8_4K) {
-        unified_pack_and_tail_kernel<FMT_FP8_4K><<<grid, 256, 0, s_main>>>(
-            q_idx, stride, e->max_logical_blks, e->decode_free_per_layer,
-            e->d_mode, e->d_fp8_lut, e->d_layer_was_dirty, e->d_doorbells,
-            e->d_cur_valid_counts, e->d_cur_resolved_slots, e->d_cur_resolved_lidxs,
-            e->d_hbm_pool, e->d_dram_pool, d_spec_hbm_bank, d_st_bank, e->d_logical_scales, e->d_tail_kv,
-            e->d_page_table, e->d_req_base_blk, e->d_decode_free_head, e->d_decode_free_pool,
-            reinterpret_cast<const uint8_t *>(static_cast<uintptr_t>(d_k_new_ptr)),
-            reinterpret_cast<const uint8_t *>(static_cast<uintptr_t>(d_v_new_ptr)),
-            d_reqs, d_seqs, packed_k, packed_v,
-            reinterpret_cast<int32_t *>(static_cast<uintptr_t>(d_valid_counts_ptr)),
-            e->d_flush_pending
-        );
-    } else {
-        unified_pack_and_tail_kernel<FMT_SYM_INT4_2K><<<grid, 256, 0, s_main>>>(
-            q_idx, stride, e->max_logical_blks, e->decode_free_per_layer,
-            e->d_mode, e->d_fp8_lut, e->d_layer_was_dirty, e->d_doorbells,
-            e->d_cur_valid_counts, e->d_cur_resolved_slots, e->d_cur_resolved_lidxs,
-            e->d_hbm_pool, e->d_dram_pool, d_spec_hbm_bank, d_st_bank, e->d_logical_scales, e->d_tail_kv,
-            e->d_page_table, e->d_req_base_blk, e->d_decode_free_head, e->d_decode_free_pool,
-            reinterpret_cast<const uint8_t *>(static_cast<uintptr_t>(d_k_new_ptr)),
-            reinterpret_cast<const uint8_t *>(static_cast<uintptr_t>(d_v_new_ptr)),
-            d_reqs, d_seqs, packed_k, packed_v,
-            reinterpret_cast<int32_t *>(static_cast<uintptr_t>(d_valid_counts_ptr)),
-            e->d_flush_pending
-        );
-    }
+    unified_pack_and_tail_kernel<<<grid, 256, 0, s_main>>>(
+        q_idx, stride, e->max_logical_blks, e->decode_free_per_layer,
+        e->d_mode, e->d_fp8_lut, e->d_layer_was_dirty, e->d_doorbells,
+        e->d_cur_valid_counts, e->d_cur_resolved_slots,
+        e->d_hbm_pool, e->d_dram_pool, d_st_bank, e->d_tail_kv,
+        e->d_page_table, e->d_req_base_blk, e->d_decode_free_head, e->d_decode_free_pool, e->d_decode_allocs,
+        reinterpret_cast<const uint8_t *>(static_cast<uintptr_t>(d_k_new_ptr)),
+        reinterpret_cast<const uint8_t *>(static_cast<uintptr_t>(d_v_new_ptr)),
+        d_reqs, d_seqs, packed_k, packed_v,
+        reinterpret_cast<int32_t *>(static_cast<uintptr_t>(d_valid_counts_ptr)),
+        e->d_flush_pending
+    );
 
     if (use_p2_uva) {
         unified_timestamp_kernel<<<1, 1, 0, s_main>>>(q_idx, 0, e->d_mode, e->d_uva_t0_ns, e->d_uva_wait_ns);
@@ -4811,24 +5380,6 @@ void mflash_u_drain_flushes(void *handle) {
             drain_layer_flushes(e, static_cast<int>(q), e->host_pin_seq, &e->h_doorbells[q], false);
         }
     }
-    if (e->payload_fmt == FMT_SYM_INT4_2K) {
-        const uint32_t stride_lba = mflash_u_lba_stride(e->payload_fmt, e->max_logical_blks);
-        const bool use_contig = (static_cast<uint64_t>(e->num_qsa_layers) * static_cast<uint64_t>(stride_lba) <= e->num_ssd_sectors);
-        e->sector_pairer.drain_dangling_halves([&](int32_t req_slot, int32_t q_idx, int32_t ev_lidx, uint32_t lba_4k, const uint8_t *sector_4k) {
-            (void)req_slot;
-            int32_t *pt_layer = &e->h_page_table[static_cast<size_t>(q_idx) * static_cast<size_t>(e->max_logical_blks)];
-            uint32_t *lba_layer = &e->h_lba_table[static_cast<size_t>(q_idx) * static_cast<size_t>(e->max_logical_blks)];
-            uint32_t dst_lba = lba_4k;
-            if (!use_contig && ev_lidx >= 0 && static_cast<uint32_t>(ev_lidx) < e->max_logical_blks) {
-                dst_lba = (lba_layer[ev_lidx] != 0xFFFFFFFFU)
-                    ? lba_layer[ev_lidx]
-                    : contiguous_or_alloc_lba(e, q_idx, ev_lidx);
-                lba_layer[ev_lidx] = dst_lba;
-            }
-            e->dram_policies[q_idx].unpin_logical(ev_lidx, pt_layer);
-            enqueue_async_flush(e, dst_lba, sector_4k);
-        });
-    }
     drain_flush_ring_only(e);
 }
 
@@ -4841,89 +5392,46 @@ int mflash_u_save_session(void *handle, int32_t req_slot, const char *meta_path)
 
     const int32_t base = e->req_base_blk[req_slot];
     if (base < 0) return -EINVAL;
-    int32_t nblks = std::max(e->req_prefill_blks[req_slot], e->req_saved_blks[req_slot]);
+    const int32_t pf_blks = e->req_prefill_blks[req_slot];
+    int32_t nblks = std::max(pf_blks, e->req_saved_blks[req_slot]);
 
-    // Persist any GPU-direct decode blocks written into d_decode_free_pool (ROUTE_HBM_ONLY / ROUTE_DIRECT_UVA)
-    if (static_cast<uint32_t>(base + nblks) < e->max_logical_blks) {
-        const uint32_t max_rem = e->max_logical_blks - static_cast<uint32_t>(base);
+    // Persist any GPU-direct decode blocks written into d_decode_free_pool (CACHE_RESIDENT_L1 / CACHE_RESIDENT_L1_L2)
+    if (static_cast<uint32_t>(base + pf_blks) < e->max_logical_blks) {
+        uint32_t next_base = e->max_logical_blks;
+        for (uint32_t rs = 0U; rs < e->max_bs; ++rs) {
+            if (static_cast<int32_t>(rs) == req_slot) continue;
+            const int32_t ob = e->req_base_blk[rs];
+            if (ob > base && static_cast<uint32_t>(ob) < next_base) {
+                next_base = static_cast<uint32_t>(ob);
+            }
+        }
+        const uint32_t max_rem = (next_base > static_cast<uint32_t>(base)) ? (next_base - static_cast<uint32_t>(base)) : 0U;
         const uint32_t scan_lim = std::min<uint32_t>(max_rem, static_cast<uint32_t>(nblks) + MFLASH_U_MAX_DECODE_FREE);
-        if (scan_lim > static_cast<uint32_t>(nblks)) {
-            const uint32_t span = scan_lim - static_cast<uint32_t>(nblks);
+        if (scan_lim > static_cast<uint32_t>(pf_blks)) {
+            const uint32_t span = scan_lim - static_cast<uint32_t>(pf_blks);
             std::vector<int32_t> d_pt_tail(span);
             alignas(4096) uint8_t fp8_4k[MFLASH_U_FP8_BLOCK_BYTES];
-            const uint32_t stride_lba = mflash_u_lba_stride(e->payload_fmt, e->max_logical_blks);
-            const bool use_contig = (static_cast<uint64_t>(e->num_qsa_layers) * static_cast<uint64_t>(stride_lba) <= e->num_ssd_sectors);
             for (uint32_t q = 0; q < e->num_qsa_layers; ++q) {
                 uint32_t *lba_layer = &e->h_lba_table[static_cast<size_t>(q) * static_cast<size_t>(e->max_logical_blks)];
-                const int32_t *d_pt_src = e->d_page_table + static_cast<size_t>(q) * e->max_logical_blks + static_cast<size_t>(base + nblks);
+                const int32_t *d_pt_src = e->d_page_table + static_cast<size_t>(q) * e->max_logical_blks + static_cast<size_t>(base + pf_blks);
                 cudaMemcpy(d_pt_tail.data(), d_pt_src, span * sizeof(int32_t), cudaMemcpyDeviceToHost);
                 for (uint32_t off = 0; off < span; ++off) {
                     const int32_t pte = d_pt_tail[off];
-                    const int32_t bid = nblks + static_cast<int32_t>(off);
+                    const int32_t bid = pf_blks + static_cast<int32_t>(off);
                     const int32_t lidx = base + bid;
                     if (pte < 0 || (pte & MFLASH_U_PTE_TIER_DRAM_BIT) != 0 || lba_layer[lidx] != 0xFFFFFFFFU) continue;
                     const uint32_t hslot = static_cast<uint32_t>(pte);
                     cudaMemcpy(fp8_4k, e->d_hbm_pool + static_cast<size_t>(hslot) * MFLASH_U_FP8_BLOCK_BYTES,
                                MFLASH_U_FP8_BLOCK_BYTES, cudaMemcpyDeviceToHost);
-                    uint32_t lba = 0U;
-                    if (e->payload_fmt == FMT_SYM_INT4_2K && !use_contig && (lidx & 1) != 0 && bid > 0 && lba_layer[lidx - 1] != 0xFFFFFFFFU) {
-                        lba = lba_layer[lidx - 1];
-                    } else {
-                        lba = contiguous_or_alloc_lba(e, static_cast<int>(q), lidx);
+                    const uint32_t lba = contiguous_or_alloc_lba(e, static_cast<int>(q), lidx);
+                    if (e->ssd_fd >= 0) {
+                        const ssize_t w = pwrite(e->ssd_fd, fp8_4k, MFLASH_U_SECTOR_BYTES,
+                                                 static_cast<off_t>(lba) * static_cast<off_t>(MFLASH_U_SECTOR_BYTES));
+                        if (w != static_cast<ssize_t>(MFLASH_U_SECTOR_BYTES)) return (w < 0) ? -errno : -EIO;
                     }
                     lba_layer[lidx] = lba;
                     if (bid + 1 > e->req_saved_blks[req_slot]) e->req_saved_blks[req_slot] = bid + 1;
-                    if (e->payload_fmt == FMT_FP8_4K) {
-                        if (e->ssd_fd >= 0) {
-                            const ssize_t w = pwrite(e->ssd_fd, fp8_4k, MFLASH_U_SECTOR_BYTES,
-                                                     static_cast<off_t>(lba) * static_cast<off_t>(MFLASH_U_SECTOR_BYTES));
-                            if (w != static_cast<ssize_t>(MFLASH_U_SECTOR_BYTES)) return -errno;
-                        }
-                    } else {
-                        uint8_t int4_2k[MFLASH_U_INT4_BLOCK_BYTES];
-                        __half sc16[MFLASH_U_INT4_SCALES_PER_BLK];
-                        quantize_fp8_4k_to_int4_2k_cpu(fp8_4k, int4_2k, sc16);
-                        if (!e->scales_on_hbm && e->h_logical_scales != nullptr) {
-                            const size_t sc_off =
-                                (static_cast<size_t>(q) * e->max_logical_blks + static_cast<size_t>(lidx)) * MFLASH_U_INT4_SCALES_PER_BLK;
-                            memcpy(e->h_logical_scales + sc_off, sc16, MFLASH_U_INT4_SCALES_PER_BLK * sizeof(__half));
-                        }
-                        alignas(4096) uint8_t sector_4k[MFLASH_U_SECTOR_BYTES];
-                        uint32_t flush_lba = 0U;
-                        int32_t completed_even = -1;
-                        if (e->sector_pairer.submit_decode_2k(req_slot, static_cast<int>(q), lidx, int4_2k, sector_4k, &flush_lba, &completed_even)) {
-                            flush_lba = lba;
-                            if (completed_even < 0 && (lidx & 1) != 0 && e->ssd_fd >= 0) {
-                                alignas(4096) uint8_t prev_sec[MFLASH_U_SECTOR_BYTES];
-                                if (pread(e->ssd_fd, prev_sec, MFLASH_U_SECTOR_BYTES,
-                                          static_cast<off_t>(flush_lba) * static_cast<off_t>(MFLASH_U_SECTOR_BYTES)) == static_cast<ssize_t>(MFLASH_U_SECTOR_BYTES)) {
-                                    memcpy(sector_4k, prev_sec, MFLASH_U_INT4_BLOCK_BYTES);
-                                }
-                            }
-                            if (e->ssd_fd >= 0) {
-                                const ssize_t w = pwrite(e->ssd_fd, sector_4k, MFLASH_U_SECTOR_BYTES,
-                                                         static_cast<off_t>(flush_lba) * static_cast<off_t>(MFLASH_U_SECTOR_BYTES));
-                                if (w != static_cast<ssize_t>(MFLASH_U_SECTOR_BYTES)) return -errno;
-                            }
-                        }
-                    }
                 }
-            }
-            if (e->payload_fmt == FMT_SYM_INT4_2K) {
-                int drain_err = 0;
-                e->sector_pairer.drain_dangling_halves([&](int32_t rs, int32_t q_i, int32_t ev_lidx, uint32_t lba_4k, const uint8_t *sec_4k) {
-                    (void)rs;
-                    uint32_t *lba_l = &e->h_lba_table[static_cast<size_t>(q_i) * e->max_logical_blks];
-                    const uint32_t dst_lba = (!use_contig && ev_lidx >= 0 && lba_l[ev_lidx] != 0xFFFFFFFFU) ? lba_l[ev_lidx] : lba_4k;
-                    alignas(4096) uint8_t aligned_sec[MFLASH_U_SECTOR_BYTES];
-                    memcpy(aligned_sec, sec_4k, MFLASH_U_SECTOR_BYTES);
-                    if (e->ssd_fd >= 0) {
-                        const ssize_t w = pwrite(e->ssd_fd, aligned_sec, MFLASH_U_SECTOR_BYTES,
-                                                 static_cast<off_t>(dst_lba) * static_cast<off_t>(MFLASH_U_SECTOR_BYTES));
-                        if (w != static_cast<ssize_t>(MFLASH_U_SECTOR_BYTES) && drain_err == 0) drain_err = -errno;
-                    }
-                });
-                if (drain_err != 0) return drain_err;
             }
             nblks = std::max(nblks, e->req_saved_blks[req_slot]);
         }
@@ -4932,31 +5440,15 @@ int mflash_u_save_session(void *handle, int32_t req_slot, const char *meta_path)
 
     FILE *fp = fopen(meta_path, "wb");
     if (!fp) return -errno;
-    const uint32_t magic = 0x4D465531U; // "MFU1"
-    const int32_t fmt = static_cast<int32_t>(e->payload_fmt);
+    const uint32_t magic = 0x4D465532U; // "MFU2"
     fwrite(&magic, sizeof(uint32_t), 1, fp);
-    fwrite(&fmt, sizeof(int32_t), 1, fp);
     fwrite(&e->num_qsa_layers, sizeof(uint32_t), 1, fp);
     fwrite(&nblks, sizeof(int32_t), 1, fp);
     fwrite(&e->ssd_cursor, sizeof(uint64_t), 1, fp);
 
-    std::vector<__half> tmp_sc;
-    if (e->payload_fmt == FMT_SYM_INT4_2K && nblks > 0) {
-        tmp_sc.resize(static_cast<size_t>(nblks) * MFLASH_U_INT4_SCALES_PER_BLK);
-    }
-
     for (uint32_t q = 0; q < e->num_qsa_layers; ++q) {
         const uint32_t *lba_layer = &e->h_lba_table[static_cast<size_t>(q) * static_cast<size_t>(e->max_logical_blks)];
         if (nblks > 0) fwrite(lba_layer + base, sizeof(uint32_t), static_cast<size_t>(nblks), fp);
-        if (e->payload_fmt == FMT_SYM_INT4_2K && nblks > 0) {
-            const size_t sc_off = (static_cast<size_t>(q) * e->max_logical_blks + static_cast<size_t>(base)) * MFLASH_U_INT4_SCALES_PER_BLK;
-            if (e->scales_on_hbm) {
-                cudaMemcpy(tmp_sc.data(), e->d_logical_scales + sc_off, tmp_sc.size() * sizeof(__half), cudaMemcpyDeviceToHost);
-                fwrite(tmp_sc.data(), sizeof(__half), tmp_sc.size(), fp);
-            } else if (e->h_logical_scales != nullptr) {
-                fwrite(e->h_logical_scales + sc_off, sizeof(__half), tmp_sc.size(), fp);
-            }
-        }
     }
     fflush(fp);
     fsync(fileno(fp));
@@ -4972,15 +5464,13 @@ int mflash_u_load_session(void *handle, int32_t req_slot, const char *meta_path,
     FILE *fp = fopen(meta_path, "rb");
     if (!fp) return -errno;
     uint32_t magic = 0U, num_layers = 0U;
-    int32_t fmt = -1, nblks = 0;
+    int32_t nblks = 0;
     uint64_t ssd_cursor = 0ULL;
     if (fread(&magic, sizeof(uint32_t), 1, fp) != 1 ||
-        fread(&fmt, sizeof(int32_t), 1, fp) != 1 ||
         fread(&num_layers, sizeof(uint32_t), 1, fp) != 1 ||
         fread(&nblks, sizeof(int32_t), 1, fp) != 1 ||
         fread(&ssd_cursor, sizeof(uint64_t), 1, fp) != 1 ||
-        magic != 0x4D465531U || fmt != static_cast<int32_t>(e->payload_fmt) ||
-        num_layers != e->num_qsa_layers || nblks < 0) {
+        magic != 0x4D465532U || num_layers != e->num_qsa_layers || nblks < 0) {
         fclose(fp);
         return -EINVAL;
     }
@@ -4992,27 +5482,11 @@ int mflash_u_load_session(void *handle, int32_t req_slot, const char *meta_path,
         return -ENOMEM;
     }
 
-    std::vector<__half> tmp_sc;
-    if (e->payload_fmt == FMT_SYM_INT4_2K && nblks > 0) {
-        tmp_sc.resize(static_cast<size_t>(nblks) * MFLASH_U_INT4_SCALES_PER_BLK);
-    }
     for (uint32_t q = 0; q < e->num_qsa_layers; ++q) {
         uint32_t *lba_layer = &e->h_lba_table[static_cast<size_t>(q) * static_cast<size_t>(e->max_logical_blks)];
         if (nblks > 0 && fread(lba_layer + base, sizeof(uint32_t), static_cast<size_t>(nblks), fp) != static_cast<size_t>(nblks)) {
             fclose(fp);
             return -EIO;
-        }
-        if (e->payload_fmt == FMT_SYM_INT4_2K && nblks > 0) {
-            if (fread(tmp_sc.data(), sizeof(__half), tmp_sc.size(), fp) != tmp_sc.size()) {
-                fclose(fp);
-                return -EIO;
-            }
-            const size_t sc_off = (static_cast<size_t>(q) * e->max_logical_blks + static_cast<size_t>(base)) * MFLASH_U_INT4_SCALES_PER_BLK;
-            if (e->scales_on_hbm) {
-                cudaMemcpy(e->d_logical_scales + sc_off, tmp_sc.data(), tmp_sc.size() * sizeof(__half), cudaMemcpyHostToDevice);
-            } else if (e->h_logical_scales != nullptr) {
-                memcpy(e->h_logical_scales + sc_off, tmp_sc.data(), tmp_sc.size() * sizeof(__half));
-            }
         }
     }
     e->req_prefill_blks[req_slot] = nblks;
@@ -5032,19 +5506,15 @@ void mflash_u_reset_stats(void *handle) {
     cudaMemset(e->d_steps, 0, e->num_qsa_layers * sizeof(uint64_t));
     cudaMemset(e->d_stat_hbm_hits, 0, e->num_qsa_layers * sizeof(uint64_t));
     cudaMemset(e->d_stat_dram_hits, 0, e->num_qsa_layers * sizeof(uint64_t));
-    cudaMemset(e->d_stat_spec_hits, 0, e->num_qsa_layers * sizeof(uint64_t));
     cudaMemset(e->d_stat_gpu_bypass_steps, 0, e->num_qsa_layers * sizeof(uint64_t));
-    cudaMemset(e->d_timeout_flag, 0, sizeof(uint32_t));
+    if (e->h_timeout_flag) __atomic_store_n(e->h_timeout_flag, 0U, __ATOMIC_RELEASE);
     for (uint32_t q = 0; q < e->num_qsa_layers; ++q) {
         e->h_doorbells[q].timeout_flag = 0U;
         e->dram_policies[q].stat_evictions = 0ULL;
-        e->dram_policies[q].stat_ghost_hits = 0ULL;
     }
     e->stat_cpu_hbm_hits.store(0ULL);
     e->stat_cpu_dram_hits.store(0ULL);
-    e->stat_cpu_spec_hits.store(0ULL);
-    e->stat_spec_ssd_misses.store(0ULL);
-    e->stat_delta_ssd_misses.store(0ULL);
+    e->stat_ssd_misses.store(0ULL);
     e->stat_hbm_evictions.store(0ULL);
     e->stat_spans.store(0ULL);
     e->stat_bg_lru_us.store(0.0);
@@ -5063,7 +5533,6 @@ void mflash_u_get_stats(void *handle, UnifiedStats *out_stats) {
     uint64_t h_st[MFLASH_U_NUM_QSA_LAYERS]{};
     uint64_t h_hh[MFLASH_U_NUM_QSA_LAYERS]{};
     uint64_t h_dh[MFLASH_U_NUM_QSA_LAYERS]{};
-    uint64_t h_sh[MFLASH_U_NUM_QSA_LAYERS]{};
     uint64_t h_bp[MFLASH_U_NUM_QSA_LAYERS]{};
     uint32_t to_flag = 0U;
 
@@ -5072,13 +5541,12 @@ void mflash_u_get_stats(void *handle, UnifiedStats *out_stats) {
     cudaMemcpy(h_st, e->d_steps, e->num_qsa_layers * sizeof(uint64_t), cudaMemcpyDeviceToHost);
     cudaMemcpy(h_hh, e->d_stat_hbm_hits, e->num_qsa_layers * sizeof(uint64_t), cudaMemcpyDeviceToHost);
     cudaMemcpy(h_dh, e->d_stat_dram_hits, e->num_qsa_layers * sizeof(uint64_t), cudaMemcpyDeviceToHost);
-    cudaMemcpy(h_sh, e->d_stat_spec_hits, e->num_qsa_layers * sizeof(uint64_t), cudaMemcpyDeviceToHost);
     cudaMemcpy(h_bp, e->d_stat_gpu_bypass_steps, e->num_qsa_layers * sizeof(uint64_t), cudaMemcpyDeviceToHost);
-    cudaMemcpy(&to_flag, e->d_timeout_flag, sizeof(uint32_t), cudaMemcpyDeviceToHost);
+    if (e->h_timeout_flag) to_flag = __atomic_load_n(e->h_timeout_flag, __ATOMIC_ACQUIRE);
 
     uint64_t sum_wn = 0ULL, sum_un = 0ULL, sum_st = 0ULL;
-    uint64_t sum_hh = 0ULL, sum_dh = 0ULL, sum_sh = 0ULL, sum_bp = 0ULL;
-    uint64_t dram_evicts = 0ULL, dram_ghosts = 0ULL;
+    uint64_t sum_hh = 0ULL, sum_dh = 0ULL, sum_bp = 0ULL;
+    uint64_t dram_evicts = 0ULL;
 
     for (uint32_t q = 0; q < e->num_qsa_layers; ++q) {
         sum_wn += h_wn[q];
@@ -5086,28 +5554,22 @@ void mflash_u_get_stats(void *handle, UnifiedStats *out_stats) {
         sum_st += h_st[q];
         sum_hh += h_hh[q];
         sum_dh += h_dh[q];
-        sum_sh += h_sh[q];
         sum_bp += h_bp[q];
         to_flag |= e->h_doorbells[q].timeout_flag;
         dram_evicts += e->dram_policies[q].stat_evictions;
-        dram_ghosts += e->dram_policies[q].stat_ghost_hits;
     }
 
     out_stats->decode_steps = sum_st;
     out_stats->hbm_hits = sum_hh + e->stat_cpu_hbm_hits.load();
     out_stats->dram_hits = sum_dh + e->stat_cpu_dram_hits.load();
-    out_stats->spec_hits = sum_sh + e->stat_cpu_spec_hits.load();
-    out_stats->spec_ssd_misses = e->stat_spec_ssd_misses.load();
-    out_stats->delta_ssd_misses = e->stat_delta_ssd_misses.load();
-    out_stats->nvme_misses = out_stats->spec_ssd_misses + out_stats->delta_ssd_misses;
+    out_stats->nvme_misses = e->stat_ssd_misses.load();
     out_stats->io_spans = e->stat_spans.load();
     out_stats->gpu_bypass_steps = sum_bp;
     out_stats->evictions = dram_evicts + e->stat_hbm_evictions.load();
-    out_stats->ghost_hits = dram_ghosts;
     out_stats->flush_enqueued = e->flush_seq_issued.load();
     out_stats->flush_completed = e->flush_seq_done.load();
     out_stats->timeout_flag = static_cast<uint64_t>(to_flag);
-    out_stats->active_route = static_cast<int32_t>(e->active_route);
+    out_stats->active_tier = static_cast<int32_t>(e->active_tier);
     out_stats->uring_caps =
         (e->rings[0].sqpoll ? MFLASH_U_URING_CAP_SQPOLL : 0U) |
         (e->rings[0].fixed_buf ? MFLASH_U_URING_CAP_FIXED_BUF : 0U) |
@@ -5118,6 +5580,550 @@ void mflash_u_get_stats(void *handle, UnifiedStats *out_stats) {
     out_stats->io_wait_ms_avg = (static_cast<double>(sum_wn) / 1e6) / denom;
     out_stats->flush_drain_ms_avg = (e->stat_bg_flush_us.load() / 1e3) / denom;
     out_stats->bg_lru_ms_avg = (e->stat_bg_lru_us.load() / 1e3) / denom;
+}
+
+int mflash_u_ngram_attach(
+    void *handle,
+    const char *ngram_ssd_path,
+    uint64_t num_rows,
+    uint64_t cache_bytes,
+    int32_t *out_attached
+) {
+    if (out_attached) *out_attached = 0;
+    if (!handle || !ngram_ssd_path || ngram_ssd_path[0] == '\0' || num_rows == 0ULL ||
+        num_rows >= static_cast<uint64_t>(MFLASH_U_NGRAM_EMPTY_TAG)) {
+        return -EINVAL;
+    }
+    MFlashUnifiedEngine *e = static_cast<MFlashUnifiedEngine *>(handle);
+    if (e->ngram.attached.load(std::memory_order_acquire)) {
+        if (out_attached) *out_attached = 1;
+        return 0;
+    }
+
+    const int fd = open(ngram_ssd_path, O_RDONLY | O_DIRECT);
+    if (fd < 0) {
+        fprintf(stderr, "mflash_u_ngram_attach open(%s) failed: %s\n", ngram_ssd_path, strerror(errno));
+        return -errno;
+    }
+    struct stat st{};
+    const uint64_t min_bytes = num_rows * static_cast<uint64_t>(MFLASH_U_NGRAM_ROW_BYTES);
+    if (fstat(fd, &st) != 0 || static_cast<uint64_t>(st.st_size) < min_bytes) {
+        const int err = (errno != 0) ? -errno : -EINVAL;
+        fprintf(stderr, "mflash_u_ngram_attach file(%s) size=%llu < need=%llu\n",
+                ngram_ssd_path, static_cast<unsigned long long>(st.st_size),
+                static_cast<unsigned long long>(min_bytes));
+        close(fd);
+        return err;
+    }
+
+    e->ngram.cache.init(num_rows, cache_bytes);
+    const uint32_t total_slots = e->ngram.cache.total_slots();
+    if (total_slots == 0U) {
+        close(fd);
+        return -EINVAL;
+    }
+
+    const int stg_cpu = compute_numa1_cpu(0);
+    const int stg_numa = ((stg_cpu >= 32 && stg_cpu < 64) || stg_cpu >= 96) ? 1 : 0;
+
+    e->ngram.fd = fd;
+    e->ngram.num_rows = num_rows;
+    e->ngram.file_bytes = static_cast<uint64_t>(st.st_size);
+    e->ngram.cache_mmap_bytes = static_cast<size_t>(total_slots) * MFLASH_U_NGRAM_ROW_BYTES;
+
+    void *cp = mmap(nullptr, e->ngram.cache_mmap_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (cp == MAP_FAILED) {
+        e->ngram.destroy();
+        return -ENOMEM;
+    }
+    madvise(cp, e->ngram.cache_mmap_bytes, MADV_HUGEPAGE);
+    first_touch_on_cpu(cp, e->ngram.cache_mmap_bytes, stg_cpu, stg_numa);
+    e->ngram.h_cache = static_cast<uint8_t *>(cp);
+    if (cudaHostRegister(e->ngram.h_cache, e->ngram.cache_mmap_bytes, cudaHostRegisterMapped) != cudaSuccess ||
+        cudaHostGetDevicePointer(reinterpret_cast<void **>(&e->ngram.d_cache), e->ngram.h_cache, 0) != cudaSuccess) {
+        e->ngram.destroy();
+        return -EFAULT;
+    }
+
+    if (posix_memalign(reinterpret_cast<void **>(&e->ngram.h_staging), 4096, MFLASH_U_NGRAM_STAGING_BYTES) != 0) {
+        e->ngram.destroy();
+        return -ENOMEM;
+    }
+    first_touch_on_cpu(e->ngram.h_staging, MFLASH_U_NGRAM_STAGING_BYTES, stg_cpu, stg_numa);
+
+    if (posix_memalign(reinterpret_cast<void **>(&e->ngram.h_db), 4096, sizeof(NgramDoorbell)) != 0) {
+        e->ngram.destroy();
+        return -ENOMEM;
+    }
+    first_touch_on_cpu(e->ngram.h_db, sizeof(NgramDoorbell), stg_cpu, stg_numa);
+    memset(e->ngram.h_db, 0, sizeof(NgramDoorbell));
+    if (cudaHostRegister(e->ngram.h_db, sizeof(NgramDoorbell), cudaHostRegisterMapped) != cudaSuccess ||
+        cudaHostGetDevicePointer(reinterpret_cast<void **>(&e->ngram.d_db), e->ngram.h_db, 0) != cudaSuccess) {
+        e->ngram.destroy();
+        return -EFAULT;
+    }
+
+    if (cudaMalloc(reinterpret_cast<void **>(&e->ngram.d_tags), static_cast<size_t>(total_slots) * sizeof(uint32_t)) != cudaSuccess ||
+        cudaMemset(e->ngram.d_tags, 0xFF, static_cast<size_t>(total_slots) * sizeof(uint32_t)) != cudaSuccess ||
+        cudaMalloc(reinterpret_cast<void **>(&e->ngram.d_seq), sizeof(uint64_t)) != cudaSuccess ||
+        cudaMemset(e->ngram.d_seq, 0, sizeof(uint64_t)) != cudaSuccess ||
+        cudaMalloc(reinterpret_cast<void **>(&e->ngram.d_timeout_flag), sizeof(uint32_t)) != cudaSuccess ||
+        cudaMemset(e->ngram.d_timeout_flag, 0, sizeof(uint32_t)) != cudaSuccess ||
+        cudaMalloc(reinterpret_cast<void **>(&e->ngram.d_stat_gathers), sizeof(uint64_t)) != cudaSuccess ||
+        cudaMemset(e->ngram.d_stat_gathers, 0, sizeof(uint64_t)) != cudaSuccess ||
+        cudaMalloc(reinterpret_cast<void **>(&e->ngram.d_stat_cache_hits), sizeof(uint64_t)) != cudaSuccess ||
+        cudaMemset(e->ngram.d_stat_cache_hits, 0, sizeof(uint64_t)) != cudaSuccess ||
+        cudaMalloc(reinterpret_cast<void **>(&e->ngram.d_stat_decode_gathers), sizeof(uint64_t)) != cudaSuccess ||
+        cudaMemset(e->ngram.d_stat_decode_gathers, 0, sizeof(uint64_t)) != cudaSuccess) {
+        e->ngram.destroy();
+        return -ENOMEM;
+    }
+
+    // Re-register io_uring fixed buffers & files inside poller_thread (quiescent)
+    if (e->poller_started) {
+        e->ngram.reg_ack.store(false, std::memory_order_release);
+        e->ngram.reg_req.store(true, std::memory_order_release);
+        while (!e->ngram.reg_ack.load(std::memory_order_acquire)) {
+            usleep(100);
+        }
+        if (e->ngram.reg_rc.load(std::memory_order_acquire) != 0) {
+            fprintf(stderr, "mflash_u_ngram_attach warn: io_uring reregister rc=%d (falling back to non-fixed)\n",
+                    e->ngram.reg_rc.load(std::memory_order_acquire));
+        }
+    }
+
+    e->ngram.last_posted_seq = 0ULL;
+    e->ngram.attached.store(true, std::memory_order_release);
+    if (out_attached) *out_attached = 1;
+    return 0;
+}
+
+int mflash_u_ngram_gather_async(
+    void *handle,
+    const int64_t *d_row_ids,
+    void *d_out_bf16,
+    uint32_t n_rows,
+    int32_t is_prefill,
+    uintptr_t stream_ptr
+) {
+    if (!handle || !d_row_ids || !d_out_bf16) return -EINVAL;
+    if (n_rows == 0U) return 0;
+    MFlashUnifiedEngine *e = static_cast<MFlashUnifiedEngine *>(handle);
+    if (!e->ngram.attached.load(std::memory_order_acquire)) return -ENODEV;
+
+    cudaStream_t st = reinterpret_cast<cudaStream_t>(stream_ptr);
+    uint16_t *out_bf16 = static_cast<uint16_t *>(d_out_bf16);
+    const bool use_prefill = (is_prefill != 0) || (n_rows > MFLASH_U_NGRAM_MAX_DECODE_ROWS);
+
+    if (!use_prefill) {
+        const uint32_t grid = (n_rows + 7U) >> 3;
+        ngram_decode_prep_kernel<<<1, 1, 0, st>>>(n_rows, e->ngram.d_db);
+        ngram_decode_lookup_kernel<<<grid, 256, 0, st>>>(
+            n_rows, e->ngram.num_rows, e->ngram.cache.set_mask(),
+            d_row_ids, e->ngram.d_tags, e->ngram.d_cache, e->ngram.d_db, out_bf16
+        );
+        ngram_ring_doorbell_kernel<<<1, 1, 0, st>>>(
+            e->ngram.d_seq, e->ngram.d_db,
+            e->ngram.d_stat_gathers, e->ngram.d_stat_cache_hits, e->ngram.d_stat_decode_gathers
+        );
+        ngram_wait_and_patch_kernel<<<1, 256, 0, st>>>(
+            e->ngram.d_seq, e->ngram.d_db, e->ngram.d_tags, e->ngram.d_timeout_flag
+        );
+        ngram_scatter_misses_kernel<<<grid, 256, 0, st>>>(
+            e->ngram.d_db, e->ngram.d_timeout_flag, out_bf16
+        );
+        return 0;
+    }
+
+    // Prefill path: host-coordinated D2H + deduplicated 8-ring io_uring read + H2D FP8->BF16
+    cudaStreamSynchronize(st);
+    if (static_cast<size_t>(n_rows) > e->ngram.pf_row_cap) {
+        if (e->ngram.h_pf_ids) cudaFreeHost(e->ngram.h_pf_ids);
+        if (e->ngram.h_pf_fp8) cudaFreeHost(e->ngram.h_pf_fp8);
+        if (e->ngram.h_pf_deltas) cudaFreeHost(e->ngram.h_pf_deltas);
+        if (e->ngram.d_pf_fp8) cudaFree(e->ngram.d_pf_fp8);
+        if (e->ngram.d_pf_deltas) cudaFree(e->ngram.d_pf_deltas);
+        e->ngram.h_pf_ids = nullptr;
+        e->ngram.h_pf_fp8 = nullptr;
+        e->ngram.h_pf_deltas = nullptr;
+        e->ngram.d_pf_fp8 = nullptr;
+        e->ngram.d_pf_deltas = nullptr;
+        e->ngram.pf_row_cap = 0ULL;
+        e->ngram.pf_delta_cap = 0ULL;
+
+        const size_t new_cap = std::max<size_t>(static_cast<size_t>(n_rows), 65536ULL);
+        const size_t d_cap = std::min<size_t>(new_cap, static_cast<size_t>(e->ngram.cache.total_slots()));
+        if (cudaHostAlloc(reinterpret_cast<void **>(&e->ngram.h_pf_ids), new_cap * sizeof(int64_t), cudaHostAllocDefault) != cudaSuccess ||
+            cudaHostAlloc(reinterpret_cast<void **>(&e->ngram.h_pf_fp8), new_cap * MFLASH_U_NGRAM_ROW_BYTES, cudaHostAllocDefault) != cudaSuccess ||
+            cudaHostAlloc(reinterpret_cast<void **>(&e->ngram.h_pf_deltas), std::max<size_t>(d_cap, 1ULL) * sizeof(NgramTagDelta), cudaHostAllocDefault) != cudaSuccess ||
+            cudaMalloc(reinterpret_cast<void **>(&e->ngram.d_pf_fp8), new_cap * MFLASH_U_NGRAM_ROW_BYTES) != cudaSuccess ||
+            cudaMalloc(reinterpret_cast<void **>(&e->ngram.d_pf_deltas), std::max<size_t>(d_cap, 1ULL) * sizeof(NgramTagDelta)) != cudaSuccess) {
+            return -ENOMEM;
+        }
+        e->ngram.pf_row_cap = new_cap;
+        e->ngram.pf_delta_cap = std::max<size_t>(d_cap, 1ULL);
+    }
+
+    if (cudaMemcpyAsync(e->ngram.h_pf_ids, d_row_ids, static_cast<size_t>(n_rows) * sizeof(int64_t), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
+        cudaStreamSynchronize(st) != cudaSuccess) {
+        return -EFAULT;
+    }
+
+    e->ngram.prefill_n_rows = n_rows;
+    e->ngram.prefill_n_deltas = 0U;
+    e->ngram.prefill_rc = 0;
+    e->ngram.prefill_ack.store(false, std::memory_order_release);
+    e->ngram.prefill_req.store(true, std::memory_order_release);
+    while (!e->ngram.prefill_ack.load(std::memory_order_acquire)) {
+        CPU_PAUSE();
+    }
+
+    const uint32_t nd = e->ngram.prefill_n_deltas;
+    if (nd > 0U) {
+        cudaMemcpyAsync(e->ngram.d_pf_deltas, e->ngram.h_pf_deltas,
+                        static_cast<size_t>(nd) * sizeof(NgramTagDelta), cudaMemcpyHostToDevice, st);
+        ngram_patch_tags_kernel<<<(nd + 255U) >> 8, 256, 0, st>>>(nd, e->ngram.d_pf_deltas, e->ngram.d_tags);
+    }
+    if (e->ngram.prefill_rc != 0) {
+        cudaStreamSynchronize(st);
+        return e->ngram.prefill_rc;
+    }
+    cudaMemcpyAsync(e->ngram.d_pf_fp8, e->ngram.h_pf_fp8,
+                    static_cast<size_t>(n_rows) * MFLASH_U_NGRAM_ROW_BYTES, cudaMemcpyHostToDevice, st);
+    const uint32_t total_quads = n_rows * 32U;
+    ngram_cast_fp8_to_bf16_kernel<<<(total_quads + 255U) >> 8, 256, 0, st>>>(n_rows, e->ngram.d_pf_fp8, out_bf16);
+    cudaStreamSynchronize(st);
+    return 0;
+}
+
+void mflash_u_ngram_reset_stats(void *handle) {
+    if (!handle) return;
+    MFlashUnifiedEngine *e = static_cast<MFlashUnifiedEngine *>(handle);
+    if (!e->ngram.attached.load(std::memory_order_acquire)) return;
+    cudaDeviceSynchronize();
+    if (e->ngram.d_stat_gathers) cudaMemset(e->ngram.d_stat_gathers, 0, sizeof(uint64_t));
+    if (e->ngram.d_stat_cache_hits) cudaMemset(e->ngram.d_stat_cache_hits, 0, sizeof(uint64_t));
+    if (e->ngram.d_stat_decode_gathers) cudaMemset(e->ngram.d_stat_decode_gathers, 0, sizeof(uint64_t));
+    if (e->ngram.d_timeout_flag) cudaMemset(e->ngram.d_timeout_flag, 0, sizeof(uint32_t));
+    if (e->ngram.h_db) e->ngram.h_db->timeout_flag = 0U;
+    e->ngram.stat_cpu_hits.store(0ULL, std::memory_order_relaxed);
+    e->ngram.stat_cpu_misses.store(0ULL, std::memory_order_relaxed);
+    e->ngram.stat_unique_sectors.store(0ULL, std::memory_order_relaxed);
+    e->ngram.stat_io_spans.store(0ULL, std::memory_order_relaxed);
+    e->ngram.stat_evictions.store(0ULL, std::memory_order_relaxed);
+    e->ngram.stat_prefill_gathers.store(0ULL, std::memory_order_relaxed);
+    e->ngram.stat_io_wait_us.store(0.0, std::memory_order_relaxed);
+}
+
+void mflash_u_ngram_get_stats(void *handle, UnifiedNgramStats *out) {
+    if (!handle || !out) return;
+    memset(out, 0, sizeof(UnifiedNgramStats));
+    MFlashUnifiedEngine *e = static_cast<MFlashUnifiedEngine *>(handle);
+    const bool is_att = e->ngram.attached.load(std::memory_order_acquire);
+    out->attached = is_att ? 1 : 0;
+    if (!is_att) return;
+    cudaDeviceSynchronize();
+
+    uint64_t gpu_gathers = 0ULL, gpu_hits = 0ULL, gpu_dec = 0ULL;
+    uint32_t gpu_to = 0U;
+    if (e->ngram.d_stat_gathers) cudaMemcpy(&gpu_gathers, e->ngram.d_stat_gathers, sizeof(uint64_t), cudaMemcpyDeviceToHost);
+    if (e->ngram.d_stat_cache_hits) cudaMemcpy(&gpu_hits, e->ngram.d_stat_cache_hits, sizeof(uint64_t), cudaMemcpyDeviceToHost);
+    if (e->ngram.d_stat_decode_gathers) cudaMemcpy(&gpu_dec, e->ngram.d_stat_decode_gathers, sizeof(uint64_t), cudaMemcpyDeviceToHost);
+    if (e->ngram.d_timeout_flag) cudaMemcpy(&gpu_to, e->ngram.d_timeout_flag, sizeof(uint32_t), cudaMemcpyDeviceToHost);
+
+    const uint64_t cpu_hits = e->ngram.stat_cpu_hits.load(std::memory_order_relaxed);
+    const uint64_t cpu_misses = e->ngram.stat_cpu_misses.load(std::memory_order_relaxed);
+    const uint64_t pf_cnt = e->ngram.stat_prefill_gathers.load(std::memory_order_relaxed);
+
+    // Note: gpu_gathers tracks decode rows; cpu_hits + cpu_misses includes prefill rows + decode miss-step rows.
+    // Total hits = gpu_hits (bypass steps) + cpu_hits (miss steps + prefill); total gathers = hits + misses.
+    out->cache_hits = gpu_hits + cpu_hits;
+    out->cache_misses = cpu_misses;
+    out->gathers = out->cache_hits + out->cache_misses;
+    out->unique_sectors_read = e->ngram.stat_unique_sectors.load(std::memory_order_relaxed);
+    out->io_spans = e->ngram.stat_io_spans.load(std::memory_order_relaxed);
+    out->evictions = e->ngram.stat_evictions.load(std::memory_order_relaxed);
+    out->prefill_gathers = pf_cnt;
+    out->decode_gathers = gpu_dec;
+    out->timeout_flag = static_cast<uint64_t>(gpu_to | (e->ngram.h_db ? e->ngram.h_db->timeout_flag : 0U));
+    out->cache_slots = static_cast<uint64_t>(e->ngram.cache.total_slots());
+    out->num_rows = e->ngram.num_rows;
+    const double calls = static_cast<double>(std::max<uint64_t>(1ULL, gpu_dec + pf_cnt));
+    out->io_wait_ms_avg = (e->ngram.stat_io_wait_us.load(std::memory_order_relaxed) / 1e3) / calls;
+}
+
+int mflash_u_verify_init(void *handle, uint32_t max_verify_rows, uint32_t verify_dram_hbm_slots) {
+    if (!handle) return -EINVAL;
+    MFlashUnifiedEngine *e = static_cast<MFlashUnifiedEngine *>(handle);
+
+    if (max_verify_rows == 0U) max_verify_rows = MFLASH_U_MAX_VERIFY_ROWS;
+    if (verify_dram_hbm_slots == 0U) verify_dram_hbm_slots = MFLASH_U_DEFAULT_VERIFY_SCRATCH_SLOTS;
+    if (verify_dram_hbm_slots > MFLASH_U_MAX_VERIFY_DEDUP) verify_dram_hbm_slots = MFLASH_U_MAX_VERIFY_DEDUP;
+
+    if (e->verify_initialized.load(std::memory_order_acquire) &&
+        e->verify_max_rows >= max_verify_rows &&
+        e->verify_dram_hbm_slots >= verify_dram_hbm_slots) {
+        return 0;
+    }
+
+    if (e->verify_initialized.load(std::memory_order_acquire)) {
+        cudaDeviceSynchronize();
+        e->verify_initialized.store(false, std::memory_order_release);
+        if (e->d_verify_kv) { cudaFree(e->d_verify_kv); e->d_verify_kv = nullptr; }
+        if (e->d_verify_dedup_slot) { cudaFree(e->d_verify_dedup_slot); e->d_verify_dedup_slot = nullptr; }
+        if (e->d_verify_dedup_lidxs) { cudaFree(e->d_verify_dedup_lidxs); e->d_verify_dedup_lidxs = nullptr; }
+        if (e->d_verify_dedup_cnt) { cudaFree(e->d_verify_dedup_cnt); e->d_verify_dedup_cnt = nullptr; }
+        if (e->d_verify_dram_cnt) { cudaFree(e->d_verify_dram_cnt); e->d_verify_dram_cnt = nullptr; }
+        if (e->d_verify_miss_cnt) { cudaFree(e->d_verify_miss_cnt); e->d_verify_miss_cnt = nullptr; }
+        if (e->d_verify_aborted) { cudaFree(e->d_verify_aborted); e->d_verify_aborted = nullptr; }
+        if (e->d_verify_force_cpu) { cudaFree(e->d_verify_force_cpu); e->d_verify_force_cpu = nullptr; }
+        if (e->d_verify_need_cpu) { cudaFree(e->d_verify_need_cpu); e->d_verify_need_cpu = nullptr; }
+        if (e->d_verify_dram_worklist) { cudaFree(e->d_verify_dram_worklist); e->d_verify_dram_worklist = nullptr; }
+        if (e->d_verify_dram_hbm) { cudaFree(e->d_verify_dram_hbm); e->d_verify_dram_hbm = nullptr; }
+        if (e->d_verify_row_bids) { cudaFree(e->d_verify_row_bids); e->d_verify_row_bids = nullptr; }
+        if (e->d_verify_row_valid_counts) { cudaFree(e->d_verify_row_valid_counts); e->d_verify_row_valid_counts = nullptr; }
+        if (e->d_verify_layer_seq) { cudaFree(e->d_verify_layer_seq); e->d_verify_layer_seq = nullptr; }
+        if (e->d_verify_flush_head) { cudaFree(e->d_verify_flush_head); e->d_verify_flush_head = nullptr; }
+        if (e->d_verify_flush_touched) { cudaFree(e->d_verify_flush_touched); e->d_verify_flush_touched = nullptr; }
+        if (e->h_verify_miss_db) { cudaHostUnregister(e->h_verify_miss_db); free(e->h_verify_miss_db); e->h_verify_miss_db = nullptr; e->d_verify_miss_db = nullptr; }
+        if (e->h_verify_flush_rings) { cudaHostUnregister(e->h_verify_flush_rings); free(e->h_verify_flush_rings); e->h_verify_flush_rings = nullptr; e->d_verify_flush_rings = nullptr; }
+    }
+
+    e->verify_max_rows = max_verify_rows;
+    e->verify_max_k = MFLASH_U_MAX_VERIFY_K;
+    e->verify_dram_hbm_slots = verify_dram_hbm_slots;
+
+    const size_t vkv_bytes = static_cast<size_t>(MFLASH_U_MAX_BS) * e->num_qsa_layers * e->verify_max_k * 1024ULL;
+    const size_t dedup_slot_bytes = static_cast<size_t>(e->num_qsa_layers) * e->max_logical_blks * sizeof(uint32_t);
+    const size_t dedup_lidx_bytes = static_cast<size_t>(e->num_qsa_layers) * MFLASH_U_MAX_VERIFY_DEDUP * sizeof(int32_t);
+    const size_t wl_bytes = static_cast<size_t>(e->num_qsa_layers) * MFLASH_U_MAX_VERIFY_DEDUP * sizeof(UnifiedDramWorkItem);
+    const size_t vhbm_bytes = static_cast<size_t>(verify_dram_hbm_slots) * MFLASH_U_FP8_BLOCK_BYTES;
+    const size_t rbid_bytes = static_cast<size_t>(max_verify_rows) * MFLASH_U_TOPK_BLKS * sizeof(int32_t);
+    const size_t rcnt_bytes = static_cast<size_t>(max_verify_rows) * sizeof(uint32_t);
+    const size_t l_u32_bytes = static_cast<size_t>(e->num_qsa_layers) * sizeof(uint32_t);
+    const size_t l_u64_bytes = static_cast<size_t>(e->num_qsa_layers) * sizeof(uint64_t);
+
+    auto fail_init = [&]() -> int {
+        if (e->d_verify_kv) { cudaFree(e->d_verify_kv); e->d_verify_kv = nullptr; }
+        if (e->d_verify_dedup_slot) { cudaFree(e->d_verify_dedup_slot); e->d_verify_dedup_slot = nullptr; }
+        if (e->d_verify_dedup_lidxs) { cudaFree(e->d_verify_dedup_lidxs); e->d_verify_dedup_lidxs = nullptr; }
+        if (e->d_verify_dedup_cnt) { cudaFree(e->d_verify_dedup_cnt); e->d_verify_dedup_cnt = nullptr; }
+        if (e->d_verify_dram_cnt) { cudaFree(e->d_verify_dram_cnt); e->d_verify_dram_cnt = nullptr; }
+        if (e->d_verify_miss_cnt) { cudaFree(e->d_verify_miss_cnt); e->d_verify_miss_cnt = nullptr; }
+        if (e->d_verify_aborted) { cudaFree(e->d_verify_aborted); e->d_verify_aborted = nullptr; }
+        if (e->d_verify_force_cpu) { cudaFree(e->d_verify_force_cpu); e->d_verify_force_cpu = nullptr; }
+        if (e->d_verify_need_cpu) { cudaFree(e->d_verify_need_cpu); e->d_verify_need_cpu = nullptr; }
+        if (e->d_verify_dram_worklist) { cudaFree(e->d_verify_dram_worklist); e->d_verify_dram_worklist = nullptr; }
+        if (e->d_verify_dram_hbm) { cudaFree(e->d_verify_dram_hbm); e->d_verify_dram_hbm = nullptr; }
+        if (e->d_verify_row_bids) { cudaFree(e->d_verify_row_bids); e->d_verify_row_bids = nullptr; }
+        if (e->d_verify_row_valid_counts) { cudaFree(e->d_verify_row_valid_counts); e->d_verify_row_valid_counts = nullptr; }
+        if (e->d_verify_layer_seq) { cudaFree(e->d_verify_layer_seq); e->d_verify_layer_seq = nullptr; }
+        if (e->d_verify_flush_head) { cudaFree(e->d_verify_flush_head); e->d_verify_flush_head = nullptr; }
+        if (e->d_verify_flush_touched) { cudaFree(e->d_verify_flush_touched); e->d_verify_flush_touched = nullptr; }
+        if (e->h_verify_miss_db) { cudaHostUnregister(e->h_verify_miss_db); free(e->h_verify_miss_db); e->h_verify_miss_db = nullptr; e->d_verify_miss_db = nullptr; }
+        if (e->h_verify_flush_rings) { cudaHostUnregister(e->h_verify_flush_rings); free(e->h_verify_flush_rings); e->h_verify_flush_rings = nullptr; e->d_verify_flush_rings = nullptr; }
+        return -ENOMEM;
+    };
+
+    if (cudaMalloc(reinterpret_cast<void **>(&e->d_verify_kv), vkv_bytes) != cudaSuccess) return fail_init();
+    if (cudaMalloc(reinterpret_cast<void **>(&e->d_verify_dedup_slot), dedup_slot_bytes) != cudaSuccess) return fail_init();
+    if (cudaMemset(e->d_verify_dedup_slot, 0xFF, dedup_slot_bytes) != cudaSuccess) return fail_init();
+    if (cudaMalloc(reinterpret_cast<void **>(&e->d_verify_dedup_lidxs), dedup_lidx_bytes) != cudaSuccess) return fail_init();
+    if (cudaMalloc(reinterpret_cast<void **>(&e->d_verify_dedup_cnt), l_u32_bytes) != cudaSuccess) return fail_init();
+    if (cudaMemset(e->d_verify_dedup_cnt, 0, l_u32_bytes) != cudaSuccess) return fail_init();
+    if (cudaMalloc(reinterpret_cast<void **>(&e->d_verify_dram_cnt), l_u32_bytes) != cudaSuccess) return fail_init();
+    if (cudaMemset(e->d_verify_dram_cnt, 0, l_u32_bytes) != cudaSuccess) return fail_init();
+    if (cudaMalloc(reinterpret_cast<void **>(&e->d_verify_miss_cnt), l_u32_bytes) != cudaSuccess) return fail_init();
+    if (cudaMemset(e->d_verify_miss_cnt, 0, l_u32_bytes) != cudaSuccess) return fail_init();
+    if (cudaMalloc(reinterpret_cast<void **>(&e->d_verify_aborted), l_u32_bytes) != cudaSuccess) return fail_init();
+    if (cudaMemset(e->d_verify_aborted, 0, l_u32_bytes) != cudaSuccess) return fail_init();
+    if (cudaMalloc(reinterpret_cast<void **>(&e->d_verify_force_cpu), l_u32_bytes) != cudaSuccess) return fail_init();
+    if (cudaMalloc(reinterpret_cast<void **>(&e->d_verify_need_cpu), l_u32_bytes) != cudaSuccess) return fail_init();
+    if (cudaMalloc(reinterpret_cast<void **>(&e->d_verify_dram_worklist), wl_bytes) != cudaSuccess) return fail_init();
+    if (cudaMalloc(reinterpret_cast<void **>(&e->d_verify_dram_hbm), vhbm_bytes) != cudaSuccess) return fail_init();
+    if (cudaMalloc(reinterpret_cast<void **>(&e->d_verify_row_bids), rbid_bytes) != cudaSuccess) return fail_init();
+    if (cudaMalloc(reinterpret_cast<void **>(&e->d_verify_row_valid_counts), rcnt_bytes) != cudaSuccess) return fail_init();
+    if (cudaMalloc(reinterpret_cast<void **>(&e->d_verify_layer_seq), l_u64_bytes) != cudaSuccess) return fail_init();
+    if (cudaMemset(e->d_verify_layer_seq, 0, l_u64_bytes) != cudaSuccess) return fail_init();
+    if (cudaMalloc(reinterpret_cast<void **>(&e->d_verify_flush_head), l_u64_bytes) != cudaSuccess) return fail_init();
+    if (cudaMemset(e->d_verify_flush_head, 0, l_u64_bytes) != cudaSuccess) return fail_init();
+    if (cudaMalloc(reinterpret_cast<void **>(&e->d_verify_flush_touched), l_u32_bytes) != cudaSuccess) return fail_init();
+    if (cudaMemset(e->d_verify_flush_touched, 0, l_u32_bytes) != cudaSuccess) return fail_init();
+
+    const size_t miss_db_bytes = static_cast<size_t>(e->num_qsa_layers) * sizeof(VerifyMissDoorbell);
+    if (posix_memalign(reinterpret_cast<void **>(&e->h_verify_miss_db), 4096, miss_db_bytes) != 0) return fail_init();
+    memset(e->h_verify_miss_db, 0, miss_db_bytes);
+    if (cudaHostRegister(e->h_verify_miss_db, miss_db_bytes, cudaHostRegisterMapped) != cudaSuccess ||
+        cudaHostGetDevicePointer(reinterpret_cast<void **>(&e->d_verify_miss_db), e->h_verify_miss_db, 0) != cudaSuccess) {
+        free(e->h_verify_miss_db);
+        e->h_verify_miss_db = nullptr;
+        return fail_init();
+    }
+
+    const size_t ring_bytes = static_cast<size_t>(e->num_qsa_layers) * sizeof(VerifyFlushLayerRing);
+    if (posix_memalign(reinterpret_cast<void **>(&e->h_verify_flush_rings), 4096, ring_bytes) != 0) return fail_init();
+    memset(e->h_verify_flush_rings, 0, ring_bytes);
+    if (cudaHostRegister(e->h_verify_flush_rings, ring_bytes, cudaHostRegisterMapped) != cudaSuccess ||
+        cudaHostGetDevicePointer(reinterpret_cast<void **>(&e->d_verify_flush_rings), e->h_verify_flush_rings, 0) != cudaSuccess) {
+        free(e->h_verify_flush_rings);
+        e->h_verify_flush_rings = nullptr;
+        return fail_init();
+    }
+
+    for (uint32_t q = 0U; q < e->num_qsa_layers; ++q) {
+        e->last_verify_posted_seq[q] = 0ULL;
+        e->last_verify_flush_seq[q] = 0ULL;
+    }
+    cudaDeviceSynchronize();
+    e->verify_initialized.store(true, std::memory_order_release);
+    return 0;
+}
+
+void mflash_u_verify_post_and_pack(
+    void *handle,
+    int q_idx,
+    int bs,
+    int K,
+    int k_stride,
+    int stride,
+    uint64_t d_topk_bids_ptr,
+    uint64_t d_k_new_fp8_ptr,
+    uint64_t d_v_new_fp8_ptr,
+    uint64_t d_req_slots_ptr,
+    uint64_t d_row_seq_lens_ptr,
+    uint64_t d_packed_k_ptr,
+    uint64_t d_packed_v_ptr,
+    uint64_t d_valid_counts_ptr,
+    uint64_t s_main_ptr,
+    uint64_t s_uva_ptr
+) {
+    if (!handle || bs <= 0 || K <= 0) return;
+    MFlashUnifiedEngine *e = static_cast<MFlashUnifiedEngine *>(handle);
+    if (q_idx < 0 || static_cast<uint32_t>(q_idx) >= e->num_qsa_layers) return;
+    if (!e->verify_initialized.load(std::memory_order_acquire)) return;
+    const uint32_t total_rows = static_cast<uint32_t>(bs) * static_cast<uint32_t>(K);
+    if (total_rows > e->verify_max_rows || static_cast<uint32_t>(K) > e->verify_max_k) {
+        fprintf(stderr, "mflash_u_verify_post_and_pack bounds exceeded rows=%u/%u K=%d/%u\n",
+                total_rows, e->verify_max_rows, K, e->verify_max_k);
+        return;
+    }
+
+    sync_lut_if_needed(e);
+    cudaStream_t s_main = reinterpret_cast<cudaStream_t>(static_cast<uintptr_t>(s_main_ptr));
+    cudaStream_t s_uva = (s_uva_ptr != 0ULL) ? reinterpret_cast<cudaStream_t>(static_cast<uintptr_t>(s_uva_ptr)) : e->s_uva;
+
+    const int32_t *d_topk_bids = reinterpret_cast<const int32_t *>(static_cast<uintptr_t>(d_topk_bids_ptr));
+    const uint8_t *d_kn = reinterpret_cast<const uint8_t *>(static_cast<uintptr_t>(d_k_new_fp8_ptr));
+    const uint8_t *d_vn = reinterpret_cast<const uint8_t *>(static_cast<uintptr_t>(d_v_new_fp8_ptr));
+    const int32_t *d_reqs = reinterpret_cast<const int32_t *>(static_cast<uintptr_t>(d_req_slots_ptr));
+    const int32_t *d_rseqs = reinterpret_cast<const int32_t *>(static_cast<uintptr_t>(d_row_seq_lens_ptr));
+    uint16_t *packed_k = reinterpret_cast<uint16_t *>(static_cast<uintptr_t>(d_packed_k_ptr));
+    uint16_t *packed_v = reinterpret_cast<uint16_t *>(static_cast<uintptr_t>(d_packed_v_ptr));
+    int32_t *valid_counts = reinterpret_cast<int32_t *>(static_cast<uintptr_t>(d_valid_counts_ptr));
+
+    unified_verify_save_kv_kernel<<<total_rows, 256, 0, s_main>>>(
+        q_idx, K, e->num_qsa_layers, e->verify_max_k, e->d_mode,
+        d_reqs, d_kn, d_vn, e->d_verify_kv
+    );
+
+    unified_verify_clear_dedup_kernel<<<1, 256, 0, s_main>>>(
+        q_idx, e->max_logical_blks, e->d_mode, e->d_doorbells,
+        e->d_verify_miss_db, e->d_verify_dedup_slot, e->d_verify_dedup_lidxs,
+        e->d_verify_dedup_cnt, e->d_verify_dram_cnt, e->d_verify_miss_cnt,
+        e->d_verify_aborted, e->d_verify_force_cpu,
+        e->d_tmp_hbm_cnt, e->d_tmp_dram_cnt
+    );
+
+    unified_verify_classify_kernel<<<total_rows, 256, 0, s_main>>>(
+        q_idx, K, k_stride, e->max_logical_blks, e->d_mode,
+        d_topk_bids, d_reqs, d_rseqs, e->d_req_base_blk, e->d_page_table,
+        e->d_verify_dedup_slot, e->d_verify_dedup_lidxs, e->d_verify_dedup_cnt,
+        e->d_verify_row_bids, e->d_verify_row_valid_counts, e->d_tmp_hbm_cnt
+    );
+
+    unified_verify_route_uniq_kernel<<<8, 256, 0, s_main>>>(
+        q_idx, e->max_logical_blks, e->dram_slots_per_layer, e->verify_dram_hbm_slots,
+        e->d_mode, e->d_verify_force_cpu, e->d_page_table,
+        e->d_verify_dedup_slot, e->d_verify_dedup_lidxs, e->d_verify_dedup_cnt,
+        e->d_verify_dram_worklist, e->d_verify_dram_cnt, e->d_verify_miss_cnt,
+        e->d_verify_miss_db, e->d_tmp_dram_cnt
+    );
+
+    unified_verify_ring_doorbell_and_clamp_kernel<<<1, 1, 0, s_main>>>(
+        q_idx, e->verify_dram_hbm_slots, e->d_mode, e->d_flush_pending,
+        e->d_verify_dram_cnt, e->d_verify_miss_cnt, e->d_verify_need_cpu,
+        e->d_verify_layer_seq, e->d_verify_miss_db
+    );
+
+    const bool use_verify_uva = (e->dram_slots_per_layer > 0U && e->d_dram_pool != nullptr &&
+                                 e->d_verify_dram_hbm != nullptr && e->verify_dram_hbm_slots > 0U);
+    if (use_verify_uva) {
+        cudaEventRecord(e->ev_p2_uva_start[q_idx], s_main);
+        cudaStreamWaitEvent(s_uva, e->ev_p2_uva_start[q_idx], 0);
+        unified_uva_gather_kernel<<<e->uva_ctas, 256, 0, s_uva>>>(
+            e->d_fp8_lut,
+            e->d_verify_dram_cnt + q_idx,
+            e->d_verify_dram_worklist + static_cast<size_t>(q_idx) * MFLASH_U_MAX_VERIFY_DEDUP,
+            e->d_dram_pool, e->d_verify_dram_hbm, nullptr, nullptr, 0
+        );
+        cudaEventRecord(e->ev_p2_uva_done[q_idx], s_uva);
+    }
+
+    unified_verify_wait_kernel<<<1, 1, 0, s_main>>>(
+        q_idx, e->d_mode, e->d_verify_need_cpu, e->d_verify_layer_seq,
+        e->d_verify_miss_db, e->d_flush_pending, e->d_verify_aborted, e->d_timeout_flag,
+        e->d_tmp_hbm_cnt, e->d_tmp_dram_cnt, e->d_stat_hbm_hits, e->d_stat_dram_hits, e->d_steps
+    );
+
+    if (use_verify_uva) {
+        cudaStreamWaitEvent(s_main, e->ev_p2_uva_done[q_idx], 0);
+    }
+
+    const int bank = q_idx & 1;
+    const uint8_t *d_st_bank = e->d_staging + static_cast<size_t>(bank) * MFLASH_U_MAX_MISS_PER_LAYER * MFLASH_U_SECTOR_BYTES;
+    const dim3 pack_grid(total_rows, static_cast<unsigned>(MFLASH_U_TOPK_BLKS + 1), 1U);
+    unified_verify_pack_kernel<<<pack_grid, 256, 0, s_main>>>(
+        q_idx, K, stride, e->max_logical_blks, e->d_mode, e->d_fp8_lut, e->d_verify_aborted,
+        e->d_verify_miss_db, e->d_verify_dedup_slot, e->d_verify_row_bids, e->d_verify_row_valid_counts,
+        e->d_page_table, e->d_req_base_blk, e->d_hbm_pool, e->d_dram_pool, e->d_verify_dram_hbm,
+        d_st_bank, e->d_tail_kv, d_kn, d_vn, d_reqs, d_rseqs,
+        packed_k, packed_v, valid_counts
+    );
+}
+
+void mflash_u_commit_verify_tokens(
+    void *handle,
+    int bs,
+    int K,
+    uint64_t d_req_slots_ptr,
+    uint64_t d_prefix_lens_ptr,
+    uint64_t d_commit_lens_ptr,
+    uint64_t stream_ptr
+) {
+    (void)K;
+    if (!handle || bs <= 0) return;
+    MFlashUnifiedEngine *e = static_cast<MFlashUnifiedEngine *>(handle);
+    if (bs > static_cast<int>(e->max_bs)) {
+        fprintf(stderr, "mflash_u_commit_verify_tokens bs=%d > max_bs=%u\n", bs, e->max_bs);
+        return;
+    }
+    if (!e->verify_initialized.load(std::memory_order_acquire)) return;
+
+    cudaStream_t st = reinterpret_cast<cudaStream_t>(static_cast<uintptr_t>(stream_ptr));
+    const dim3 cgrid(static_cast<unsigned>(bs), static_cast<unsigned>(e->num_qsa_layers), 1U);
+    unified_commit_verify_kernel<<<cgrid, 256, 0, st>>>(
+        e->num_qsa_layers, e->max_logical_blks, e->decode_free_per_layer, e->verify_max_k,
+        e->d_mode,
+        reinterpret_cast<const int32_t *>(static_cast<uintptr_t>(d_req_slots_ptr)),
+        reinterpret_cast<const int32_t *>(static_cast<uintptr_t>(d_prefix_lens_ptr)),
+        reinterpret_cast<const int32_t *>(static_cast<uintptr_t>(d_commit_lens_ptr)),
+        e->d_req_base_blk, e->d_verify_kv, e->d_tail_kv, e->d_hbm_pool, e->d_page_table,
+        e->d_decode_free_head, e->d_decode_free_pool, e->d_decode_allocs,
+        e->d_verify_flush_head, e->d_verify_flush_rings, e->d_verify_flush_touched
+    );
+    unified_commit_mark_flush_pending_kernel<<<1, 32, 0, st>>>(
+        e->num_qsa_layers, e->d_mode, e->d_verify_flush_touched, e->d_flush_pending
+    );
 }
 
 } // extern "C"

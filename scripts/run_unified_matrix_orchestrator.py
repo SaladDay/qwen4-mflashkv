@@ -37,6 +37,10 @@ EFF_JSON_HOST = os.path.join(WORK_HOST_DIR, "results/unified_efficiency_results.
 CELL_LOG_DIR = os.path.join(NVME_HOST_DIR, "unified_bench_logs")
 GATE_LOCK_CONT = "/nvme_tmp/locks/unified_decode_gate.lock"
 ACTIVE_FLAG_CONT = "/nvme_tmp/locks/active_unified_nvme_decoder"
+NGRAM_SSD_CONT = "/nvme_tmp/ple_table/qwen4_ngram_fp8.bin"
+NGRAM_CACHE_MIB = 512
+DEFAULT_DRAM_KV_GIB = 7.5
+HEAVY_DISK_LOCK = threading.Lock()
 
 NUMA0_CPUSETS = {
     0: "16-23,80-87",
@@ -66,13 +70,15 @@ def _worker_env_args(wid: int) -> list[str]:
     ]
 
 MATRIX_CTXS = [16384, 32768, 65536, 131072, 262144, 524288, 1048064]
-MATRIX_BSS = [1, 2, 4, 8, 16, 32, 64]
-SWEEP_32K_BSS = [1, 2, 4, 8, 12, 16, 20, 24, 32, 40, 48, 56, 64]
+MATRIX_BSS = [1, 2, 4, 8, 16, 32, 64, 96]
+MATRIX_1M_EXTRA_BSS = [10, 12]
+SWEEP_32K_BSS = [1, 2, 4, 8, 12, 16, 20, 24, 32, 40, 48, 56, 64, 72, 80, 96]
 
 
-def canonical_key(profile: str, dram_gib: float, ctx: int, bs: int) -> str:
+def canonical_key(dram_gib: float, ctx: int, bs: int, no_lookahead: bool = False) -> str:
     d_tag = f"{dram_gib:g}"
-    return f"{profile}_d{d_tag}_{ctx}x{bs}"
+    la_tag = "_m0" if no_lookahead else ""
+    return f"unified_d{d_tag}{la_tag}_{ctx}x{bs}"
 
 
 def load_staging() -> dict:
@@ -181,37 +187,37 @@ def cleanup_worker(w: dict):
         print(f"[cleanup w{wid}] deleted {cname} and {bdir}", flush=True)
 
 
-def hbm_ladder_for_cell(profile: str, ctx: int, bs: int, dram_gib: float) -> list[tuple[int, bool]]:
-    """Return [(hbm_slots, pool4x), ...] attempts in priority order."""
+def hbm_ladder_for_cell(ctx: int, bs: int) -> list[int]:
+    """Return [hbm_slots, ...] attempts for unified 3-tier FP8 engine."""
     live_toks = ctx * bs
-    if dram_gib <= 0.1:
-        if bs <= 32 and live_toks <= 2162688:
-            return [(624640, False), (320000, False), (160000, False), (64000, False)]
-        return [(320000, False), (160000, False), (64000, False)]
-
-    if profile == "approx-int4":
-        if live_toks > 2500000:
-            # Try standard 320B first if <=4.5M and ctx<=262K, then fall back to Pool-4x (45B/tok)
-            attempts = []
-            if live_toks <= 4500000:
-                attempts.extend([(160000, False), (64000, False)])
-            if ctx <= 262144:
-                attempts.extend([(200000, True), (120000, True), (64000, True)])
-            return attempts if attempts else [(64000, False)]
-        if bs <= 32 and live_toks <= 2162688:
-            return [(624640, False), (260000, False), (160000, False), (64000, False)]
-        return [(200000, False), (120000, False), (64000, False)]
-
-    # exact / approx-fp8
-    if bs <= 32 and live_toks <= 2162688:
-        return [(624640, False), (320000, False), (160000, False), (64000, False)]
-    if bs in (40, 48) or (live_toks > 2162688 and bs <= 16):
-        return [(320000, False), (160000, False), (64000, False)]
-    return [(160000, False), (64000, False)]
+    if live_toks <= 1_050_000:
+        return [680960, 624640, 320000]
+    if live_toks <= 4_500_000:
+        return [480000, 448000, 384000, 320000, 160000, 65536]
+    return [160000, 96000, 65536, 32768]
 
 
-def run_single_cell(wid: int, cname: str, profile: str, dram_gib: float, ctx: int, bs: int, policy: str = "clock", max_gap_p2: int = 1) -> dict:
-    key = canonical_key(profile, dram_gib, ctx, bs)
+def _unlink_worker_ssd(ssd_host: str, wid: int, reason: str):
+    if os.path.exists(ssd_host):
+        try:
+            os.remove(ssd_host)
+            print(f"[disk w{wid}] unlinked {ssd_host} ({reason})", flush=True)
+        except OSError as exc:
+            print(f"[disk w{wid}] warn unlink {ssd_host}: {exc}", flush=True)
+
+
+def run_single_cell(
+    wid: int,
+    cname: str,
+    dram_gib: float,
+    ctx: int,
+    bs: int,
+    max_gap: int = 1,
+    no_lookahead: bool = False,
+    ngram_ssd_path: str = NGRAM_SSD_CONT,
+    ngram_cache_mib: int = NGRAM_CACHE_MIB,
+) -> dict:
+    key = canonical_key(dram_gib, ctx, bs, no_lookahead=no_lookahead)
     existing = load_staging().get(key)
     if existing and existing.get("status") in ("OK", "CUDA_OOM"):
         print(f"[w{wid}] SKIP {key} ({existing['status']})", flush=True)
@@ -219,66 +225,96 @@ def run_single_cell(wid: int, cname: str, profile: str, dram_gib: float, ctx: in
 
     ssd_cont = f"/nvme_tmp/unified_w{wid}.bin"
     ssd_host = os.path.join(NVME_HOST_DIR, f"unified_w{wid}.bin")
-    ladder = hbm_ladder_for_cell(profile, ctx, bs, dram_gib)
+    ladder = hbm_ladder_for_cell(ctx, bs)
     log_path = os.path.join(CELL_LOG_DIR, f"{key}.log")
     cpuset = NUMA0_CPUSETS[wid]
+    live_toks = ctx * bs
+    heavy_disk = live_toks >= 8_000_000
+    unlink_after = live_toks >= 4_194_304
 
     t0 = time.time()
     print(f"[w{wid}] START {key} ladder={ladder}", flush=True)
-    with open(log_path, "w") as lf:
-        for idx, (hbm_slots, use_p4x) in enumerate(ladder):
-            is_last = (idx == len(ladder) - 1)
-            cmd = [
-                "sudo", "-n", "nvidia-container-runtime", "exec",
-                "--user", "1650:1650",
-            ] + _worker_env_args(wid) + [
-                cname,
-                "taskset", "-c", cpuset,
-                "python3", "-u", "/work/bench/bench_unified_engine.py",
-                "--profile", profile,
-                "--dram-gib", str(dram_gib),
-                "--policy", policy,
-                "--max-gap-p2", str(max_gap_p2),
-                "--ctx", str(ctx),
-                "--bs", str(bs),
-                "--hbm-slots", str(hbm_slots),
-                "--ssd-path", ssd_cont,
-                "--out-json", STAGING_JSON_CONT,
-                "--json-section", "cells",
-                "--cell-key", key,
-                "--gate-lock", GATE_LOCK_CONT,
-                "--active-decoder-flag", ACTIVE_FLAG_CONT,
-                "--prefill-lock", PREFILL_LOCK_CONT,
-            ]
-            if use_p4x:
-                cmd.append("--pool4x")
-            if is_last:
-                cmd.append("--record-oom")
-            lf.write(f"\n=== TRY hbm_slots={hbm_slots} pool4x={use_p4x} (last={is_last}) ===\n")
-            lf.flush()
-            proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=lf, stderr=subprocess.STDOUT)
-            if proc.returncode == 0:
+
+    def _run_attempts():
+        with open(log_path, "w") as lf:
+            for idx, hbm_slots in enumerate(ladder):
+                is_last = (idx == len(ladder) - 1)
+                cmd = [
+                    "sudo", "-n", "nvidia-container-runtime", "exec",
+                    "--user", "1650:1650",
+                ] + _worker_env_args(wid) + [
+                    cname,
+                    "taskset", "-c", cpuset,
+                    "python3", "-u", "/work/scripts/bench_unified_engine.py",
+                    "--dram-gib", str(dram_gib),
+                    "--max-gap", str(max_gap),
+                    "--ctx", str(ctx),
+                    "--bs", str(bs),
+                    "--hbm-slots", str(hbm_slots),
+                    "--ngram-ssd-path", ngram_ssd_path,
+                    "--ngram-cache-mib", str(ngram_cache_mib),
+                    "--ssd-path", ssd_cont,
+                    "--out-json", STAGING_JSON_CONT,
+                    "--json-section", "cells",
+                    "--cell-key", key,
+                    "--gate-lock", GATE_LOCK_CONT,
+                    "--active-decoder-flag", ACTIVE_FLAG_CONT,
+                    "--prefill-lock", PREFILL_LOCK_CONT,
+                ]
+                if no_lookahead:
+                    cmd.append("--no-lookahead")
+                if is_last:
+                    cmd.append("--record-oom")
+                lf.write(f"\n=== TRY hbm_slots={hbm_slots} (last={is_last}) ===\n")
+                lf.flush()
+                proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=lf, stderr=subprocess.STDOUT)
+                if proc.returncode == 0:
+                    break
+                if proc.returncode == 42:
+                    continue
                 break
-            if proc.returncode == 42:
-                continue
-            break
+
+    if heavy_disk:
+        with HEAVY_DISK_LOCK:
+            try:
+                _run_attempts()
+            finally:
+                _unlink_worker_ssd(ssd_host, wid, f"live_toks={live_toks}")
+    else:
+        try:
+            _run_attempts()
+        finally:
+            if unlink_after:
+                _unlink_worker_ssd(ssd_host, wid, f"live_toks={live_toks}")
 
     rec = load_staging().get(key, {"status": "UNKNOWN"})
     dt = time.time() - t0
     print(
         f"[w{wid}] DONE  {key} in {dt:.1f}s status={rec.get('status')} "
-        f"tot={rec.get('total_tps', '-')} route={rec.get('active_route', '-')} "
-        f"p4x={rec.get('pool4x', False)} vram={rec.get('vram_used_mib', '-')}",
+        f"tot={rec.get('total_tps', '-')} tier={rec.get('active_tier', '-')} "
+        f"vram={rec.get('vram_used_mib', '-')} rss={rec.get('host_rss_gib', '-')}",
         flush=True,
     )
     time.sleep(2.0)
     return rec
 
 
-def run_column_task(wid: int, cname: str, profile: str, dram_gib: float, ctx: int, bs_list: list[int], stop_on_oom: bool = True, max_gap_p2: int = 1):
+def run_column_task(
+    wid: int,
+    cname: str,
+    dram_gib: float,
+    ctx: int,
+    bs_list: list[int],
+    stop_on_oom: bool = True,
+    max_gap: int = 1,
+    no_lookahead: bool = False,
+    ngram_ssd_path: str = NGRAM_SSD_CONT,
+    ngram_cache_mib: int = NGRAM_CACHE_MIB,
+):
     oom_bs = None
+    bs8_ok = False
     for bs in bs_list:
-        key = canonical_key(profile, dram_gib, ctx, bs)
+        key = canonical_key(dram_gib, ctx, bs, no_lookahead=no_lookahead)
         if oom_bs is not None and stop_on_oom:
             if key not in load_staging():
                 save_staging_cell(key, {
@@ -286,35 +322,61 @@ def run_column_task(wid: int, cname: str, profile: str, dram_gib: float, ctx: in
                     "seq_len": ctx,
                     "bs": bs,
                     "dram_gib": dram_gib,
-                    "profile": profile,
-                    "pool4x": False,
+                    "use_lookahead": not no_lookahead,
                     "status": "CUDA_OOM",
                     "inferred_from_smaller_oom": oom_bs,
                     "live_kv_tokens": bs * ctx,
                     "qsa_kv_gb": (bs * ctx * 10240) / 1e9,
                 })
             continue
-        rec = run_single_cell(wid, cname, profile, dram_gib, ctx, bs, max_gap_p2=max_gap_p2)
-        if rec.get("status") == "CUDA_OOM" and stop_on_oom:
-            oom_bs = bs
+        rec = run_single_cell(
+            wid, cname, dram_gib, ctx, bs,
+            max_gap=max_gap, no_lookahead=no_lookahead,
+            ngram_ssd_path=ngram_ssd_path, ngram_cache_mib=ngram_cache_mib,
+        )
+        if bs == 8 and rec.get("status") == "OK":
+            bs8_ok = True
+        if rec.get("status") == "CUDA_OOM":
+            if ctx == 1048064 and bs == 16 and bs8_ok:
+                for pbs in MATRIX_1M_EXTRA_BSS:
+                    prec = run_single_cell(
+                        wid, cname, dram_gib, ctx, pbs,
+                        max_gap=max_gap, no_lookahead=no_lookahead,
+                        ngram_ssd_path=ngram_ssd_path, ngram_cache_mib=ngram_cache_mib,
+                    )
+                    if prec.get("status") == "CUDA_OOM":
+                        break
+            if stop_on_oom:
+                oom_bs = bs
 
 
-def run_batch_sweep_if_small(wid: int, cname: str, profile: str, dram_gib: float, ctxs: list[int], bss: list[int], hbm_slots: int, policy: str = "clock", max_gap_p2: int = 1):
+def run_batch_sweep_if_small(
+    wid: int,
+    cname: str,
+    dram_gib: float,
+    ctxs: list[int],
+    bss: list[int],
+    hbm_slots: int,
+    max_gap: int = 1,
+    no_lookahead: bool = False,
+    ngram_ssd_path: str = NGRAM_SSD_CONT,
+    ngram_cache_mib: int = NGRAM_CACHE_MIB,
+):
     """Run a list of small/safe cells in a single SGLang process to avoid repeated 110s model reloads."""
     pending = []
     cells = load_staging()
     for c in ctxs:
         for b in bss:
-            k = canonical_key(profile, dram_gib, c, b)
+            k = canonical_key(dram_gib, c, b, no_lookahead=no_lookahead)
             if cells.get(k, {}).get("status") != "OK":
                 pending.append((c, b, k))
     if not pending:
         return
 
     ssd_cont = f"/nvme_tmp/unified_w{wid}.bin"
-    log_path = os.path.join(CELL_LOG_DIR, f"batch_{profile}_d{dram_gib:g}_{ctxs[0]}x{bss[0]}.log")
+    la_tag = "m0" if no_lookahead else "m3"
+    log_path = os.path.join(CELL_LOG_DIR, f"batch_d{dram_gib:g}_{la_tag}_{ctxs[0]}x{bss[0]}.log")
     cpuset = NUMA0_CPUSETS[wid]
-    # Run in temp section and promote each cell under canonical_key
     tmp_sec = f"batch_{wid}"
     cmd = [
         "sudo", "-n", "nvidia-container-runtime", "exec",
@@ -322,14 +384,14 @@ def run_batch_sweep_if_small(wid: int, cname: str, profile: str, dram_gib: float
     ] + _worker_env_args(wid) + [
         cname,
         "taskset", "-c", cpuset,
-        "python3", "-u", "/work/bench/bench_unified_engine.py",
-        "--profile", profile,
+        "python3", "-u", "/work/scripts/bench_unified_engine.py",
         "--dram-gib", str(dram_gib),
-        "--policy", policy,
-        "--max-gap-p2", str(max_gap_p2),
+        "--max-gap", str(max_gap),
         "--ctx-list", ",".join(str(x) for x in sorted(set(c for c, _, _ in pending))),
         "--bs-list", ",".join(str(x) for x in sorted(set(b for _, b, _ in pending))),
         "--hbm-slots", str(hbm_slots),
+        "--ngram-ssd-path", ngram_ssd_path,
+        "--ngram-cache-mib", str(ngram_cache_mib),
         "--ssd-path", ssd_cont,
         "--out-json", STAGING_JSON_CONT,
         "--json-section", tmp_sec,
@@ -337,7 +399,9 @@ def run_batch_sweep_if_small(wid: int, cname: str, profile: str, dram_gib: float
         "--active-decoder-flag", ACTIVE_FLAG_CONT,
         "--prefill-lock", PREFILL_LOCK_CONT,
     ]
-    print(f"[w{wid}] BATCH {profile} d={dram_gib}G ctxs={ctxs} bss={bss} hbm={hbm_slots}", flush=True)
+    if no_lookahead:
+        cmd.append("--no-lookahead")
+    print(f"[w{wid}] BATCH d={dram_gib}G la={not no_lookahead} ctxs={ctxs} bss={bss} hbm={hbm_slots}", flush=True)
     with open(log_path, "w") as lf:
         proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=lf, stderr=subprocess.STDOUT)
 
@@ -354,46 +418,47 @@ def run_batch_sweep_if_small(wid: int, cname: str, profile: str, dram_gib: float
         print(f"[w{wid}] WARN batch exited rc={proc.returncode}, falling back to single-cell for any missing", flush=True)
         for c, b, k in pending:
             if load_staging().get(k, {}).get("status") != "OK":
-                run_single_cell(wid, cname, profile, dram_gib, c, b, policy=policy, max_gap_p2=max_gap_p2)
+                run_single_cell(
+                    wid, cname, dram_gib, c, b,
+                    max_gap=max_gap, no_lookahead=no_lookahead,
+                    ngram_ssd_path=ngram_ssd_path, ngram_cache_mib=ngram_cache_mib,
+                )
 
 
-def export_final_jsons():
-    """Assemble results/unified_matrix_results.json and results/unified_efficiency_results.json
-    matching the pure 2-tier (dram_gib=0.0) schema consumed by scripts/plot_unified_results.py.
-    """
+def export_final_jsons(dram_kv_gib: float = DEFAULT_DRAM_KV_GIB, ngram_cache_mib: int = NGRAM_CACHE_MIB):
+    """Assemble results/unified_matrix_results.json and results/unified_efficiency_results.json."""
     cells = load_staging()
+    total_dram_gib = round(dram_kv_gib + ngram_cache_mib / 1024.0, 2)
 
     matrix_out = {
         "generated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
-        "dram_gib": 0.0,
-        "unified_exact": {},
-        "unified_approx": {},
+        "dram_gib": total_dram_gib,
+        "dram_kv_gib": dram_kv_gib,
+        "ngram_cache_mib": ngram_cache_mib,
+        "unified": {},
     }
-    for prof_key, prof_name in [("unified_exact", "exact"), ("unified_approx", "approx-fp8")]:
-        for c in MATRIX_CTXS:
-            for b in MATRIX_BSS:
-                sk = canonical_key(prof_name, 0.0, c, b)
-                if sk in cells:
-                    matrix_out[prof_key][f"{c}x{b}"] = cells[sk]
+    for c in MATRIX_CTXS:
+        bss_for_c = sorted(set(MATRIX_BSS + (MATRIX_1M_EXTRA_BSS if c == 1048064 else [])))
+        for b in bss_for_c:
+            sk = canonical_key(dram_kv_gib, c, b)
+            if sk in cells:
+                matrix_out["unified"][f"{c}x{b}"] = cells[sk]
 
     eff_out = {
         "generated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
-        "dram_gib": 0.0,
-        "unified_exact_0g": {"w2_32k_concurrency": [], "w3_bs1_ctx": []},
-        "unified_approx_0g": {"w2_32k_concurrency": [], "w3_bs1_ctx": []},
+        "dram_gib": total_dram_gib,
+        "dram_kv_gib": dram_kv_gib,
+        "ngram_cache_mib": ngram_cache_mib,
+        "unified_8g": {"w2_32k_concurrency": [], "w3_bs1_ctx": []},
     }
-    for eff_key, prof_name, dgib in [
-        ("unified_exact_0g", "exact", 0.0),
-        ("unified_approx_0g", "approx-fp8", 0.0),
-    ]:
-        for b in SWEEP_32K_BSS:
-            sk = canonical_key(prof_name, dgib, 32768, b)
-            if sk in cells:
-                eff_out[eff_key]["w2_32k_concurrency"].append(cells[sk])
-        for c in MATRIX_CTXS:
-            sk = canonical_key(prof_name, dgib, c, 1)
-            if sk in cells:
-                eff_out[eff_key]["w3_bs1_ctx"].append(cells[sk])
+    for b in SWEEP_32K_BSS:
+        sk = canonical_key(dram_kv_gib, 32768, b)
+        if sk in cells:
+            eff_out["unified_8g"]["w2_32k_concurrency"].append(cells[sk])
+    for c in MATRIX_CTXS:
+        sk = canonical_key(dram_kv_gib, c, 1)
+        if sk in cells:
+            eff_out["unified_8g"]["w3_bs1_ctx"].append(cells[sk])
 
     for path, obj in [(MATRIX_JSON_HOST, matrix_out), (EFF_JSON_HOST, eff_out)]:
         tmp = path + f".tmp.{os.getpid()}"
@@ -403,8 +468,13 @@ def export_final_jsons():
         print(f"Exported {path}", flush=True)
 
 
-def run_phase_b_gate():
-    """Phase B Step 1: Parallel Parity + v10 Floor + approx-int4 NIAH Gate across GPUs 0-3."""
+def run_phase_b_gate(
+    dram_kv_gib: float = DEFAULT_DRAM_KV_GIB,
+    ngram_ssd_path: str = NGRAM_SSD_CONT,
+    ngram_cache_mib: int = NGRAM_CACHE_MIB,
+    max_gap: int = 1,
+):
+    """Gate: Unified Floors, Spillover, 8.39M Smoke & NIAH across GPUs 0-1."""
     os.makedirs(NVME_HOST_DIR, exist_ok=True)
     os.makedirs(os.path.join(NVME_HOST_DIR, "locks"), exist_ok=True)
     os.makedirs(CELL_LOG_DIR, exist_ok=True)
@@ -414,23 +484,114 @@ def run_phase_b_gate():
     if os.path.exists(active_flag):
         os.remove(active_flag)
 
-    def _exec(wid: int, cname: str, extra_args: list[str], log_name: str):
+    def _exec(
+        wid: int,
+        cname: str,
+        extra_args: list[str],
+        log_name: str,
+        heavy_disk: bool = False,
+        use_ngram: bool = True,
+        ladder: list[int] | None = None,
+        skip_if_key: str = "",
+    ):
+        if skip_if_key and os.path.exists(gate_json_host):
+            try:
+                with open(gate_json_host) as f:
+                    gd = json.load(f)
+                entry = gd.get(skip_if_key)
+                valid_skip = False
+                if isinstance(entry, dict):
+                    if skip_if_key.startswith("niah_"):
+                        dets = entry.get("details") or []
+                        valid_skip = (
+                            bool(entry.get("all_passed", False))
+                            and entry.get("timeout_failures", 1) == 0
+                            and len(dets) > 0
+                            and all(
+                                d.get("ok") is True
+                                and d.get("timeout_flag", 1) == 0
+                                and (
+                                    not use_ngram
+                                    or (d.get("ngram_attached", 0) == 1 and d.get("ngram_timeout_flag", 1) == 0)
+                                )
+                                for d in dets
+                            )
+                        )
+                    else:
+                        st_e = entry.get("stats") or {}
+                        cold_e = entry.get("cold_stats")
+                        cold_ok = isinstance(cold_e, dict) and (
+                            cold_e.get("timeout_flag", 1) == 0
+                            and (
+                                not use_ngram
+                                or (
+                                    isinstance(cold_e.get("ngram"), dict)
+                                    and cold_e["ngram"].get("attached", 0) == 1
+                                    and cold_e["ngram"].get("timeout_flag", 1) == 0
+                                )
+                            )
+                        )
+                        valid_skip = (
+                            entry.get("status") == "OK"
+                            and cold_ok
+                            and st_e.get("timeout_flag", 1) == 0
+                            and (
+                                not use_ngram
+                                or (
+                                    isinstance(st_e.get("ngram"), dict)
+                                    and st_e["ngram"].get("attached", 0) == 1
+                                    and st_e["ngram"].get("timeout_flag", 1) == 0
+                                )
+                            )
+                        )
+                if valid_skip:
+                    print(f"[gate w{wid}] SKIP {log_name} ({skip_if_key} validated)", flush=True)
+                    return
+            except Exception:
+                pass
         ssd_cont = f"/nvme_tmp/unified_gate_w{wid}.bin"
-        cmd = [
-            "sudo", "-n", "nvidia-container-runtime", "exec", "--user", "1650:1650",
-        ] + _worker_env_args(wid) + [
-            cname, "taskset", "-c", NUMA0_CPUSETS[wid],
-            "python3", "-u", "/work/bench/bench_unified_engine.py",
-            "--ssd-path", ssd_cont,
-            "--out-json", gate_json_cont,
-        ] + extra_args
+        ssd_host = os.path.join(NVME_HOST_DIR, f"unified_gate_w{wid}.bin")
+        attempts = ladder if ladder is not None else [None]
         log_p = os.path.join(CELL_LOG_DIR, log_name)
-        print(f"[gate w{wid}] START {log_name}", flush=True)
-        with open(log_p, "w") as lf:
-            proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=lf, stderr=subprocess.STDOUT)
-        print(f"[gate w{wid}] DONE  {log_name} rc={proc.returncode}", flush=True)
-        if proc.returncode != 0:
-            raise RuntimeError(f"Gate step {log_name} failed rc={proc.returncode} (see {log_p})")
+        print(f"[gate w{wid}] START {log_name} attempts={attempts}", flush=True)
+
+        def _do():
+            rc = 1
+            with open(log_p, "w") as lf:
+                for hbm_s in attempts:
+                    cmd = [
+                        "sudo", "-n", "nvidia-container-runtime", "exec", "--user", "1650:1650",
+                    ] + _worker_env_args(wid) + [
+                        cname, "taskset", "-c", NUMA0_CPUSETS[wid],
+                        "python3", "-u", "/work/scripts/bench_unified_engine.py",
+                        "--ssd-path", ssd_cont,
+                        "--ngram-ssd-path", ngram_ssd_path if use_ngram else "",
+                        "--ngram-cache-mib", str(ngram_cache_mib),
+                        "--out-json", gate_json_cont,
+                    ] + extra_args
+                    if hbm_s is not None:
+                        cmd.extend(["--hbm-slots", str(hbm_s)])
+                    lf.write(f"\n=== GATE TRY hbm_slots={hbm_s} use_ngram={use_ngram} ===\n")
+                    lf.flush()
+                    proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=lf, stderr=subprocess.STDOUT)
+                    rc = proc.returncode
+                    if rc == 0:
+                        break
+                    if rc == 42 and ladder is not None:
+                        continue
+                    break
+            print(f"[gate w{wid}] DONE  {log_name} rc={rc}", flush=True)
+            if rc != 0:
+                raise RuntimeError(f"Gate step {log_name} failed rc={rc} (see {log_p})")
+
+        if heavy_disk:
+            with HEAVY_DISK_LOCK:
+                try:
+                    _do()
+                finally:
+                    _unlink_worker_ssd(ssd_host, wid, f"gate {log_name}")
+        else:
+            _do()
         time.sleep(2.0)
 
     try:
@@ -438,17 +599,15 @@ def run_phase_b_gate():
             ensure_worker_container(w)
 
         def gw0():
-            _exec(0, WORKER_SPECS[0]["cname"], ["--profile", "exact", "--parity-check", "--parity-mode", "cg", "--dram-gib", "0.0", "--use-exact-la"], "gate_cg_v0_la.log")
-            _exec(0, WORKER_SPECS[0]["cname"], ["--profile", "exact", "--parity-check", "--parity-mode", "shadow"], "gate_shadow.log")
-            _exec(0, WORKER_SPECS[0]["cname"], ["--profile", "exact", "--dram-gib", "0.0", "--ctx", "32768", "--bs", "32", "--hbm-slots", "624640", "--cell-key", "floor_exact_32Kx32_v0", "--gate-lock", GATE_LOCK_CONT, "--active-decoder-flag", ACTIVE_FLAG_CONT, "--prefill-lock", PREFILL_LOCK_CONT], "gate_floor_32k_v0.log")
-            _exec(0, WORKER_SPECS[0]["cname"], ["--profile", "exact", "--dram-gib", "0.0", "--ctx", "1048064", "--bs", "1", "--hbm-slots", "624640", "--cell-key", "floor_exact_1Mx1_v0", "--gate-lock", GATE_LOCK_CONT, "--active-decoder-flag", ACTIVE_FLAG_CONT, "--prefill-lock", PREFILL_LOCK_CONT], "gate_floor_1m_exact_v0.log")
+            _exec(0, WORKER_SPECS[0]["cname"], ["--dram-gib", str(dram_kv_gib), "--ctx", "32768", "--bs", "32", "--max-gap", str(max_gap), "--cell-key", "floor_32Kx32_8g", "--gate-lock", GATE_LOCK_CONT, "--active-decoder-flag", ACTIVE_FLAG_CONT, "--prefill-lock", PREFILL_LOCK_CONT], "gate_32kx32_8g.log", ladder=hbm_ladder_for_cell(32768, 32))
+            _exec(0, WORKER_SPECS[0]["cname"], ["--dram-gib", str(dram_kv_gib), "--ctx", "1048064", "--bs", "1", "--max-gap", str(max_gap), "--cell-key", "floor_1Mx1_8g", "--gate-lock", GATE_LOCK_CONT, "--active-decoder-flag", ACTIVE_FLAG_CONT, "--prefill-lock", PREFILL_LOCK_CONT], "gate_1mx1_8g.log", ladder=hbm_ladder_for_cell(1048064, 1))
+            _exec(0, WORKER_SPECS[0]["cname"], ["--dram-gib", "0", "--no-lookahead", "--ctx", "32768", "--bs", "64", "--max-gap", str(max_gap), "--cell-key", "spill_32Kx64_0g_m0", "--gate-lock", GATE_LOCK_CONT, "--active-decoder-flag", ACTIVE_FLAG_CONT, "--prefill-lock", PREFILL_LOCK_CONT], "gate_32kx64_0g_m0.log", ladder=hbm_ladder_for_cell(32768, 64))
 
         def gw1():
             time.sleep(25.0)
-            _exec(1, WORKER_SPECS[1]["cname"], ["--profile", "approx-fp8", "--dram-gib", "0.0", "--ctx", "32768", "--bs", "32", "--hbm-slots", "624640", "--max-gap-p2", "1", "--cell-key", "floor_approx_32Kx32_v0_gap1", "--gate-lock", GATE_LOCK_CONT, "--active-decoder-flag", ACTIVE_FLAG_CONT, "--prefill-lock", PREFILL_LOCK_CONT], "gate_approx_32k_v0_gap1.log")
-            _exec(1, WORKER_SPECS[1]["cname"], ["--profile", "approx-fp8", "--dram-gib", "0.0", "--ctx", "32768", "--bs", "32", "--hbm-slots", "624640", "--max-gap-p2", "0", "--cell-key", "floor_approx_32Kx32_v0_gap0", "--gate-lock", GATE_LOCK_CONT, "--active-decoder-flag", ACTIVE_FLAG_CONT, "--prefill-lock", PREFILL_LOCK_CONT], "gate_approx_32k_v0_gap0.log")
-            _exec(1, WORKER_SPECS[1]["cname"], ["--profile", "approx-fp8", "--dram-gib", "0.0", "--ctx", "1048064", "--bs", "1", "--hbm-slots", "624640", "--max-gap-p2", "1", "--cell-key", "floor_approx_1Mx1_v0", "--gate-lock", GATE_LOCK_CONT, "--active-decoder-flag", ACTIVE_FLAG_CONT, "--prefill-lock", PREFILL_LOCK_CONT], "gate_floor_1m_approx_v0.log")
-            _exec(1, WORKER_SPECS[1]["cname"], ["--profile", "approx-fp8", "--dram-gib", "0.0", "--parity-check"], "gate_approx_niah.log")
+            _exec(1, WORKER_SPECS[1]["cname"], ["--dram-gib", str(dram_kv_gib), "--ctx", "32768", "--bs", "64", "--max-gap", str(max_gap), "--cell-key", "spill_32Kx64_8g", "--gate-lock", GATE_LOCK_CONT, "--active-decoder-flag", ACTIVE_FLAG_CONT, "--prefill-lock", PREFILL_LOCK_CONT], "gate_32kx64_8g.log", ladder=hbm_ladder_for_cell(32768, 64))
+            _exec(1, WORKER_SPECS[1]["cname"], ["--dram-gib", str(dram_kv_gib), "--ctx", "1048064", "--bs", "8", "--max-gap", str(max_gap), "--cell-key", "smoke_1Mx8_8g", "--gate-lock", GATE_LOCK_CONT, "--active-decoder-flag", ACTIVE_FLAG_CONT, "--prefill-lock", PREFILL_LOCK_CONT], "gate_1mx8_8g.log", heavy_disk=True, ladder=hbm_ladder_for_cell(1048064, 8))
+            _exec(1, WORKER_SPECS[1]["cname"], ["--dram-gib", str(dram_kv_gib), "--max-gap", str(max_gap), "--parity-check", "--niah-ctxs", "262144,1048064"], "gate_niah_8g.log")
 
         errs = []
         def _wrap(fn):
@@ -481,7 +640,15 @@ def run_phase_b_gate():
                 pass
 
 
-def run_suite_jobs(mode: str, approx_gap_p2: int = 1):
+def run_suite_jobs(
+    mode: str,
+    max_gap: int = 1,
+    dram_kv_gib: float = DEFAULT_DRAM_KV_GIB,
+    no_lookahead: bool = False,
+    ngram_ssd_path: str = NGRAM_SSD_CONT,
+    ngram_cache_mib: int = NGRAM_CACHE_MIB,
+    first_rung_hbm: int = 680960,
+):
     os.makedirs(NVME_HOST_DIR, exist_ok=True)
     os.makedirs(os.path.join(NVME_HOST_DIR, "locks"), exist_ok=True)
     os.makedirs(CELL_LOG_DIR, exist_ok=True)
@@ -494,57 +661,45 @@ def run_suite_jobs(mode: str, approx_gap_p2: int = 1):
             ensure_worker_container(w)
 
         if mode in ("matrix", "all"):
-            # Run Suite 1 (7x7 Exact + Approx @ 0.0 GiB Pure 2-Tier) across 2 GPUs (staggered 25s) in parallel!
             def job_w0():
-                run_batch_sweep_if_small(0, WORKER_SPECS[0]["cname"], "exact", 0.0, [16384, 32768, 65536, 131072, 262144, 524288, 1048064], [1], 624640)
-                run_batch_sweep_if_small(0, WORKER_SPECS[0]["cname"], "exact", 0.0, [16384], [2, 4, 8, 16, 32], 624640)
-                run_column_task(0, WORKER_SPECS[0]["cname"], "exact", 0.0, 16384, [64])
-                run_batch_sweep_if_small(0, WORKER_SPECS[0]["cname"], "exact", 0.0, [32768], [2, 4, 8, 16, 32], 624640)
-                run_column_task(0, WORKER_SPECS[0]["cname"], "exact", 0.0, 32768, [64])
-                run_column_task(0, WORKER_SPECS[0]["cname"], "exact", 0.0, 65536, [2, 4, 8, 16, 32, 64])
-                run_column_task(0, WORKER_SPECS[0]["cname"], "exact", 0.0, 131072, [2, 4, 8, 16, 32, 64])
-                run_column_task(0, WORKER_SPECS[0]["cname"], "exact", 0.0, 262144, [2, 4, 8, 16, 32])
-                run_column_task(0, WORKER_SPECS[0]["cname"], "exact", 0.0, 524288, [2, 4, 8, 16])
-                run_column_task(0, WORKER_SPECS[0]["cname"], "exact", 0.0, 1048064, [2, 4, 8])
+                run_batch_sweep_if_small(0, WORKER_SPECS[0]["cname"], dram_kv_gib, [16384, 32768, 65536, 131072, 262144, 524288], [1], first_rung_hbm, max_gap=max_gap, no_lookahead=no_lookahead, ngram_ssd_path=ngram_ssd_path, ngram_cache_mib=ngram_cache_mib)
+                run_column_task(0, WORKER_SPECS[0]["cname"], dram_kv_gib, 1048064, [1], max_gap=max_gap, no_lookahead=no_lookahead, ngram_ssd_path=ngram_ssd_path, ngram_cache_mib=ngram_cache_mib)
+                run_batch_sweep_if_small(0, WORKER_SPECS[0]["cname"], dram_kv_gib, [16384], [2, 4, 8, 16, 32], first_rung_hbm, max_gap=max_gap, no_lookahead=no_lookahead, ngram_ssd_path=ngram_ssd_path, ngram_cache_mib=ngram_cache_mib)
+                run_column_task(0, WORKER_SPECS[0]["cname"], dram_kv_gib, 16384, [64, 96], max_gap=max_gap, no_lookahead=no_lookahead, ngram_ssd_path=ngram_ssd_path, ngram_cache_mib=ngram_cache_mib)
+                run_column_task(0, WORKER_SPECS[0]["cname"], dram_kv_gib, 131072, [2, 4, 8, 16, 32, 64, 96], max_gap=max_gap, no_lookahead=no_lookahead, ngram_ssd_path=ngram_ssd_path, ngram_cache_mib=ngram_cache_mib)
+                run_column_task(0, WORKER_SPECS[0]["cname"], dram_kv_gib, 524288, [2, 4, 8, 16, 32, 64], max_gap=max_gap, no_lookahead=no_lookahead, ngram_ssd_path=ngram_ssd_path, ngram_cache_mib=ngram_cache_mib)
 
             def job_w1():
                 time.sleep(25.0)
-                run_batch_sweep_if_small(1, WORKER_SPECS[1]["cname"], "approx-fp8", 0.0, [16384, 32768, 65536, 131072, 262144, 524288, 1048064], [1], 624640, max_gap_p2=approx_gap_p2)
-                run_batch_sweep_if_small(1, WORKER_SPECS[1]["cname"], "approx-fp8", 0.0, [16384], [2, 4, 8, 16, 32], 624640, max_gap_p2=approx_gap_p2)
-                run_column_task(1, WORKER_SPECS[1]["cname"], "approx-fp8", 0.0, 16384, [64], max_gap_p2=approx_gap_p2)
-                run_batch_sweep_if_small(1, WORKER_SPECS[1]["cname"], "approx-fp8", 0.0, [32768], [2, 4, 8, 16, 32], 624640, max_gap_p2=approx_gap_p2)
-                run_column_task(1, WORKER_SPECS[1]["cname"], "approx-fp8", 0.0, 32768, [64], max_gap_p2=approx_gap_p2)
-                run_column_task(1, WORKER_SPECS[1]["cname"], "approx-fp8", 0.0, 65536, [2, 4, 8, 16, 32, 64], max_gap_p2=approx_gap_p2)
-                run_column_task(1, WORKER_SPECS[1]["cname"], "approx-fp8", 0.0, 131072, [2, 4, 8, 16, 32, 64], max_gap_p2=approx_gap_p2)
-                run_column_task(1, WORKER_SPECS[1]["cname"], "approx-fp8", 0.0, 262144, [2, 4, 8, 16, 32], max_gap_p2=approx_gap_p2)
-                run_column_task(1, WORKER_SPECS[1]["cname"], "approx-fp8", 0.0, 524288, [2, 4, 8, 16], max_gap_p2=approx_gap_p2)
-                run_column_task(1, WORKER_SPECS[1]["cname"], "approx-fp8", 0.0, 1048064, [2, 4, 8], max_gap_p2=approx_gap_p2)
+                run_batch_sweep_if_small(1, WORKER_SPECS[1]["cname"], dram_kv_gib, [32768], [2, 4, 8, 16, 32], first_rung_hbm, max_gap=max_gap, no_lookahead=no_lookahead, ngram_ssd_path=ngram_ssd_path, ngram_cache_mib=ngram_cache_mib)
+                run_column_task(1, WORKER_SPECS[1]["cname"], dram_kv_gib, 32768, [64, 96], max_gap=max_gap, no_lookahead=no_lookahead, ngram_ssd_path=ngram_ssd_path, ngram_cache_mib=ngram_cache_mib)
+                run_column_task(1, WORKER_SPECS[1]["cname"], dram_kv_gib, 65536, [2, 4, 8, 16, 32, 64, 96], max_gap=max_gap, no_lookahead=no_lookahead, ngram_ssd_path=ngram_ssd_path, ngram_cache_mib=ngram_cache_mib)
+                run_column_task(1, WORKER_SPECS[1]["cname"], dram_kv_gib, 262144, [2, 4, 8, 16, 32, 64, 96], max_gap=max_gap, no_lookahead=no_lookahead, ngram_ssd_path=ngram_ssd_path, ngram_cache_mib=ngram_cache_mib)
+                run_column_task(1, WORKER_SPECS[1]["cname"], dram_kv_gib, 1048064, [2, 4, 8, 16, 32], max_gap=max_gap, no_lookahead=no_lookahead, ngram_ssd_path=ngram_ssd_path, ngram_cache_mib=ngram_cache_mib)
 
             threads = [threading.Thread(target=fn) for fn in (job_w0, job_w1)]
             for t in threads:
                 t.start()
             for t in threads:
                 t.join()
-            export_final_jsons()
+            export_final_jsons(dram_kv_gib=dram_kv_gib, ngram_cache_mib=ngram_cache_mib)
 
         if mode in ("efficiency", "all"):
-            # Run Suite 2 extra 32K concurrency points ([12, 20, 24, 40, 48, 56]) @ 0.0 GiB across 2 GPUs!
             def eff_w0():
-                run_batch_sweep_if_small(0, WORKER_SPECS[0]["cname"], "exact", 0.0, [32768], [12, 20, 24], 624640)
-                run_column_task(0, WORKER_SPECS[0]["cname"], "exact", 0.0, 32768, [40, 48, 56], stop_on_oom=True)
+                run_batch_sweep_if_small(0, WORKER_SPECS[0]["cname"], dram_kv_gib, [32768], [12, 20, 24], first_rung_hbm, max_gap=max_gap, no_lookahead=no_lookahead, ngram_ssd_path=ngram_ssd_path, ngram_cache_mib=ngram_cache_mib)
+                run_column_task(0, WORKER_SPECS[0]["cname"], dram_kv_gib, 32768, [40, 48], stop_on_oom=True, max_gap=max_gap, no_lookahead=no_lookahead, ngram_ssd_path=ngram_ssd_path, ngram_cache_mib=ngram_cache_mib)
 
             def eff_w1():
                 if mode == "efficiency":
                     time.sleep(25.0)
-                run_batch_sweep_if_small(1, WORKER_SPECS[1]["cname"], "approx-fp8", 0.0, [32768], [12, 20, 24], 624640, max_gap_p2=approx_gap_p2)
-                run_column_task(1, WORKER_SPECS[1]["cname"], "approx-fp8", 0.0, 32768, [40, 48, 56], stop_on_oom=True, max_gap_p2=approx_gap_p2)
+                run_column_task(1, WORKER_SPECS[1]["cname"], dram_kv_gib, 32768, [56, 72, 80], stop_on_oom=True, max_gap=max_gap, no_lookahead=no_lookahead, ngram_ssd_path=ngram_ssd_path, ngram_cache_mib=ngram_cache_mib)
 
             threads = [threading.Thread(target=fn) for fn in (eff_w0, eff_w1)]
             for t in threads:
                 t.start()
             for t in threads:
                 t.join()
-            export_final_jsons()
+            export_final_jsons(dram_kv_gib=dram_kv_gib, ngram_cache_mib=ngram_cache_mib)
 
     finally:
         for w in WORKER_SPECS:
@@ -557,17 +712,35 @@ def run_suite_jobs(mode: str, approx_gap_p2: int = 1):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Unified MFlashKV / TriFlashKV 4-GPU Orchestrator")
+    parser = argparse.ArgumentParser(description="Unified MFlashKV Orchestrator (ABI v2)")
     parser.add_argument("--mode", choices=["parity", "matrix", "efficiency", "all", "export"], required=True)
-    parser.add_argument("--approx-gap-p2", type=int, default=1)
+    parser.add_argument("--max-gap", type=int, default=1)
+    parser.add_argument("--dram-kv-gib", type=float, default=DEFAULT_DRAM_KV_GIB)
+    parser.add_argument("--no-lookahead", action="store_true")
+    parser.add_argument("--ngram-ssd-path", type=str, default=NGRAM_SSD_CONT)
+    parser.add_argument("--ngram-cache-mib", type=int, default=NGRAM_CACHE_MIB)
+    parser.add_argument("--first-rung-hbm", type=int, default=680960)
     args = parser.parse_args()
 
     if args.mode == "export":
-        export_final_jsons()
+        export_final_jsons(dram_kv_gib=args.dram_kv_gib, ngram_cache_mib=args.ngram_cache_mib)
     elif args.mode == "parity":
-        run_phase_b_gate()
+        run_phase_b_gate(
+            dram_kv_gib=args.dram_kv_gib,
+            ngram_ssd_path=args.ngram_ssd_path,
+            ngram_cache_mib=args.ngram_cache_mib,
+            max_gap=args.max_gap,
+        )
     else:
-        run_suite_jobs(args.mode, approx_gap_p2=args.approx_gap_p2)
+        run_suite_jobs(
+            args.mode,
+            max_gap=args.max_gap,
+            dram_kv_gib=args.dram_kv_gib,
+            no_lookahead=bool(args.no_lookahead),
+            ngram_ssd_path=args.ngram_ssd_path,
+            ngram_cache_mib=args.ngram_cache_mib,
+            first_rung_hbm=args.first_rung_hbm,
+        )
 
 
 if __name__ == "__main__":
