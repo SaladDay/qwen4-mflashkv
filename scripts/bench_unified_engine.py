@@ -36,8 +36,11 @@ QSA_LAYERS = [3, 7, 11, 15, 19, 23, 27, 31, 35, 39]
 QSA_TO_IDX = {lid: i for i, lid in enumerate(QSA_LAYERS)}
 MAX_ACTIVE_SLOTS = 104
 
-DEFAULT_SO = "/work/build/libmflash_unified.so"
-DEFAULT_ADAPTERS = "/work/cache/lookahead_adapters_m3.pt"
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+_REPO_SO = os.path.join(REPO_ROOT, "build", "libmflash_unified.so")
+_REPO_ADAPTERS = os.path.join(REPO_ROOT, "cache", "lookahead_adapters_m3.pt")
+DEFAULT_SO = _REPO_SO if (os.path.exists(_REPO_SO) or not os.path.exists("/work/build/libmflash_unified.so")) else "/work/build/libmflash_unified.so"
+DEFAULT_ADAPTERS = _REPO_ADAPTERS if (os.path.exists(_REPO_ADAPTERS) or not os.path.exists("/work/cache/lookahead_adapters_m3.pt")) else "/work/cache/lookahead_adapters_m3.pt"
 
 # CacheTierState (ABI v2)
 CACHE_IDLE = 0
@@ -1186,6 +1189,7 @@ def init_sglang_runner(
     bs_capture: list,
     tag: str,
     so_path: str = DEFAULT_SO,
+    adapters_path: str = DEFAULT_ADAPTERS,
     ctrl_kwargs: dict = None,
     context_length: int = None,
     disable_cuda_graph: bool = False,
@@ -1210,7 +1214,7 @@ def init_sglang_runner(
             apply_ngram_model_load_patches(ngram_ssd_path)
         lib = load_unified_lib(so_path)
         use_la_flag = bool(ctrl_kwargs.get("use_lookahead", True))
-        adapters = load_adapters(DEFAULT_ADAPTERS) if use_la_flag else {}
+        adapters = load_adapters(adapters_path) if use_la_flag else {}
         apply_unified_patches(holder, lib, adapters=adapters, **ctrl_kwargs)
 
     if mem_fraction_static is not None:
@@ -1527,6 +1531,7 @@ def run_niah_sanity(args, ppl_data, distill_data):
         bs_capture=[1],
         tag=f"u_niah_{max_ctx}_d{args.dram_gib:g}_la{int(use_la_n)}",
         so_path=args.so_path,
+        adapters_path=args.adapters_path,
         ctrl_kwargs={
             "ssd_path": args.ssd_path,
             "max_logical_blks": max_lblk,
@@ -1625,6 +1630,7 @@ def main():
     parser.add_argument("--niah-depths", type=str, default="0.15,0.38,0.62,0.85", help="Comma-separated fractional NIAH depths")
     parser.add_argument("--no-lookahead", action="store_true", help="Disable L-3 lookahead (use Layer-L selection m=0)")
     parser.add_argument("--so-path", type=str, default=DEFAULT_SO)
+    parser.add_argument("--adapters-path", type=str, default=DEFAULT_ADAPTERS, help="Path to pre-distilled m=3 LookaheadQueryAdapter checkpoint (.pt)")
     parser.add_argument("--ssd-path", type=str, default="/nvme_tmp/unified_bench.bin")
     parser.add_argument("--hbm-slots", type=int, default=680960)
     parser.add_argument("--residency-bias", type=float, default=0.35)
@@ -1685,6 +1691,7 @@ def main():
             bs_capture=bs_capture,
             tag=f"u_fp8_{max_ctx}x{max_bs}_h{args.hbm_slots}",
             so_path=args.so_path,
+            adapters_path=args.adapters_path,
             ctrl_kwargs={
                 "ssd_path": args.ssd_path,
                 "max_logical_blks": max_lblk,

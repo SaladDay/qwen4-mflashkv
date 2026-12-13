@@ -75,6 +75,47 @@ Combining MFlashKV with a 5-layer (`1.27 GiB`, `K = 8`) `DFlash2` draft model (`
 
 ![SM120 FP8 + Shared Page-Table Verify Co-Design](figures/feishu_15_dflash2_verify.png)
 
+## Pre-trained Lookahead Predictor (`m = 3`)
+
+Download the fine-tuned `m = 3` (`L - 3` pre-MoE) `LookaheadQueryAdapter` checkpoint directly from GitHub Releases ([`v0.2.0`](https://github.com/SaladDay/qwen4-mflashkv/releases/tag/v0.2.0)):
+
+- **Download**: [`lookahead_adapters_m3.pt`](https://github.com/SaladDay/qwen4-mflashkv/releases/download/v0.2.0/lookahead_adapters_m3.pt) (`90.09 MiB` FP32 checkpoint / `~45 MiB` BF16 in VRAM)
+- **SHA-256**: `89c0684d0218f27f1713861cfdb7a06160bf77392f4073d8f4276a28757d351a`
+- **Format**: PyTorch `dict[int, state_dict]` keyed by all 10 QSA layer IDs `L ∈ {3, 7, 11, 15, 19, 23, 27, 31, 35, 39}` (`LookaheadQueryAdapter(hidden_size=2048, q_dim=512, rank=512)`, distilled from layer `L - 3` pre-MoE hidden states; can also be re-distilled in ~45 s via `scripts/train_lookahead_adapter.py`).
+
+```bash
+mkdir -p cache
+curl -L -o cache/lookahead_adapters_m3.pt \
+  https://github.com/SaladDay/qwen4-mflashkv/releases/download/v0.2.0/lookahead_adapters_m3.pt
+```
+
+Standalone loading example:
+
+```python
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+class LookaheadQueryAdapter(nn.Module):
+    def __init__(self, hidden_size=2048, q_dim=512, rank=512):
+        super().__init__()
+        self.norm = nn.RMSNorm(hidden_size, eps=1e-6)
+        self.lin = nn.Linear(hidden_size, q_dim, bias=False)
+        self.down = nn.Linear(hidden_size, rank, bias=False)
+        self.up = nn.Linear(rank, q_dim, bias=False)
+
+    def forward(self, h_la: torch.Tensor, q_base: torch.Tensor) -> torch.Tensor:
+        hn = F.rms_norm(h_la, (h_la.shape[-1],), self.norm.weight, 1e-6)
+        return q_base + F.linear(hn, self.lin.weight) + F.linear(F.silu(F.linear(hn, self.down.weight)), self.up.weight)
+
+ckpt = torch.load("cache/lookahead_adapters_m3.pt", map_location="cuda")
+adapters = {}
+for layer_id, sd in ckpt.items():
+    m = LookaheadQueryAdapter().cuda()
+    m.load_state_dict(sd)
+    adapters[int(layer_id)] = m.to(torch.bfloat16).eval()
+```
+
 ## Quick Start
 
 ```bash
@@ -82,13 +123,17 @@ Combining MFlashKV with a 5-layer (`1.27 GiB`, `K = 8`) `DFlash2` draft model (`
 make NVCC_ARCH=-arch=sm_120 build/libmflash_unified.so build/test_unified_plugins
 ./build/test_unified_plugins
 
-# 2. Extract 20.48 GB Qwen4 N-gram table to NVMe SSD (run once)
+# 2. Download the pre-trained m = 3 Lookahead predictor (90.09 MiB) and extract 20.48 GB N-gram table to NVMe
+mkdir -p cache
+curl -L -o cache/lookahead_adapters_m3.pt \
+  https://github.com/SaladDay/qwen4-mflashkv/releases/download/v0.2.0/lookahead_adapters_m3.pt
 export QWEN4_MODEL_PATH=/path/to/Qwen4-35B-A3B
 python3 scripts/extract_qwen4_ngram_ssd.py --model-path "$QWEN4_MODEL_PATH" --out /path/to/nvme/qwen4_ngram_fp8.bin
 
-# 3. Run unified L1/L2/NVMe benchmark & 0-8 GiB DRAM budget ablation
+# 3. Run unified L1/L2/NVMe benchmark (reads QWEN4_MODEL_PATH from env)
 python3 scripts/bench_unified_engine.py \
-  --model-path "$QWEN4_MODEL_PATH" \
+  --adapters-path cache/lookahead_adapters_m3.pt \
+  --ssd-path /path/to/nvme/unified_bench.bin \
   --ngram-ssd-path /path/to/nvme/qwen4_ngram_fp8.bin \
   --dram-gib 7.5 --ctx 32768 --bs 32
 
