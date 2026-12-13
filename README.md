@@ -77,17 +77,11 @@ Combining MFlashKV with a 5-layer (`1.27 GiB`, `K = 8`) `DFlash2` draft model (`
 
 ## Pre-trained Lookahead Predictor (`m = 3`)
 
-Download the fine-tuned `m = 3` (`L - 3` pre-MoE) `LookaheadQueryAdapter` checkpoint directly from GitHub Releases ([`v0.2.0`](https://github.com/SaladDay/qwen4-mflashkv/releases/tag/v0.2.0)):
+The fine-tuned `m = 3` (`L - 3` pre-MoE) `LookaheadQueryAdapter` checkpoint is tracked directly in this repository at [`cache/lookahead_adapters_m3.pt`](cache/lookahead_adapters_m3.pt):
 
-- **Download**: [`lookahead_adapters_m3.pt`](https://github.com/SaladDay/qwen4-mflashkv/releases/download/v0.2.0/lookahead_adapters_m3.pt) (`90.09 MiB` FP32 checkpoint / `~45 MiB` BF16 in VRAM)
+- **Path**: [`cache/lookahead_adapters_m3.pt`](cache/lookahead_adapters_m3.pt) (`90.09 MiB` FP32 checkpoint / `~45 MiB` BF16 in VRAM)
 - **SHA-256**: `89c0684d0218f27f1713861cfdb7a06160bf77392f4073d8f4276a28757d351a`
 - **Format**: PyTorch `dict[int, state_dict]` keyed by all 10 QSA layer IDs `L ∈ {3, 7, 11, 15, 19, 23, 27, 31, 35, 39}` (`LookaheadQueryAdapter(hidden_size=2048, q_dim=512, rank=512)`, distilled from layer `L - 3` pre-MoE hidden states; can also be re-distilled in ~45 s via `scripts/train_lookahead_adapter.py`).
-
-```bash
-mkdir -p cache
-curl -L -o cache/lookahead_adapters_m3.pt \
-  https://github.com/SaladDay/qwen4-mflashkv/releases/download/v0.2.0/lookahead_adapters_m3.pt
-```
 
 Standalone loading example:
 
@@ -123,10 +117,7 @@ for layer_id, sd in ckpt.items():
 make NVCC_ARCH=-arch=sm_120 build/libmflash_unified.so build/test_unified_plugins
 ./build/test_unified_plugins
 
-# 2. Download the pre-trained m = 3 Lookahead predictor (90.09 MiB) and extract 20.48 GB N-gram table to NVMe
-mkdir -p cache
-curl -L -o cache/lookahead_adapters_m3.pt \
-  https://github.com/SaladDay/qwen4-mflashkv/releases/download/v0.2.0/lookahead_adapters_m3.pt
+# 2. Extract 20.48 GB N-gram table to NVMe (`cache/lookahead_adapters_m3.pt` is included in the repo)
 export QWEN4_MODEL_PATH=/path/to/Qwen4-35B-A3B
 python3 scripts/extract_qwen4_ngram_ssd.py --model-path "$QWEN4_MODEL_PATH" --out /path/to/nvme/qwen4_ngram_fp8.bin
 
