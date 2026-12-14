@@ -1,6 +1,20 @@
 # qwen4-mflashkv
 
-Porting MiniMax's **MFlashKV** async NVMe KV offload and **3-layer Lookahead** prefetch onto frozen **Qwen4-35B-A3B** in **SGLang** (`Full Decode CUDA Graph`) on a single **32 GB RTX 5090**.
+We adapted [MiniMax MFlashKV](https://github.com/MiniMax-AI/MFlashKV) to Qwen4-35B-A3B in SGLang. A single **32 GB RTX 5090** decoded **32 × 256K at 1,032 tok/s** or **8 × 1M at 615 tok/s**. Each batch had about **80 GiB of active FP8 KV** and a 2.375 GiB GPU cache for historical pages.
+
+![Aggregate decode on one RTX 5090. At 32 × 128K, MFlashKV reached 1,384 tok/s versus 552 with GPU-only KV. At 32 × 256K, it reached 1,032 versus 252. At 8 × 1M it reached 615, while one 1M prompt exceeded the GPU-only KV budget.](figures/previous-query/decode.png)
+
+**Previous-query prefetch.** The previous token's query decides which pages to fetch three layers early. The current query decides which cached and incoming pages to attend to. This needs no trained predictor or second round of reads. On GovReport continuations, perplexity rose **0.12% at 128K** and **0.13% at 256K** versus GPU-only KV. We did not measure 1M perplexity.
+
+**What improved?** At 32 × 256K, one concurrent batch delivered **4.10× the aggregate decode throughput** of the same inputs in 16 GPU-only batches of two. With just 256 output tokens per request, serial prefill dominated total time. The full workload took 526 s with MFlashKV and 506 s with GPU-only KV.
+
+[Benchmark report and data](results/previous-query/README.md) · [Read overlap](results/previous-query/README.md#read-overlap) · [Perplexity](results/previous-query/README.md#perplexity)
+
+---
+
+## Released engine
+
+The results above come from a separate experimental build. The [Quick Start](#quick-start) and benchmarks below use the earlier engine with a trained Lookahead adapter and a host KV cache.
 
 ![Single RTX 5090 + 8 GiB Host Cache + Local NVMe SSD vs Stock SGLang](figures/feishu_00_hero.png)
 
