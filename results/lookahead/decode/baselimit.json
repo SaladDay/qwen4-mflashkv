@@ -1,0 +1,39 @@
+{
+  "info": {
+    "mode": "hbm",
+    "row_fp8": 71,
+    "load_s": 78.08335328102112,
+    "max_total_num_tokens": 821632,
+    "max_running_requests": 1,
+    "rope_cache_len": 1048832,
+    "captured_graph_bs": [
+      1
+    ],
+    "init_vram_used_mib": 30805,
+    "init_vram_total_mib": 32607,
+    "hbm_slots": 0,
+    "preload": null,
+    "backend": "hbm",
+    "residency_bonus": 0.0,
+    "force_spill": 0,
+    "text_only": true,
+    "cold_steps": 4,
+    "warmup_steps": 6,
+    "decode_steps": 255,
+    "host_input": true,
+    "context_length": 1048576,
+    "mem_fraction_static": 0.94,
+    "allocator_reserve": 320,
+    "local_pages_per_layer": 0,
+    "ssd_ngram": false,
+    "paged_prefill": false
+  },
+  "cells": [
+    {
+      "bs": 1,
+      "seq_len": 1048064,
+      "status": "CAPACITY_CUTOFF"
+    }
+  ],
+  "complete": true
+}

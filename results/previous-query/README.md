@@ -2,7 +2,7 @@
 
 **32 concurrent 256K prompts, 1,032 decode tok/s.** A single 32 GB RTX 5090 held 2.375 GiB of historical KV pages on the GPU. [MFlashKV](https://github.com/MiniMax-AI/MFlashKV) fetched missing pages from one PCIe 4.0 ×4 NVMe SSD. No host KV cache or trained predictor was needed.
 
-These measurements come from an experimental SGLang build. The [public Quick Start](../../README.md#quick-start) runs the earlier Lookahead engine.
+These measurements come from an experimental SGLang build. See the [current release](../../README.md) for the trained predictor and the [earlier guide](../../docs/host-cache.md#quick-start) for the host-cache engine.
 
 ## Capacity and throughput
 

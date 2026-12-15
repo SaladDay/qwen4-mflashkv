@@ -1,0 +1,12 @@
+=== resident bs=8 init_len=256 hbm_slots=624640 topk=64 warmup=0 steps=64 trace=361fded585b4cd43 ===
+  mode=3 prefill+readback=0.033s prepare=0.002s
+  PASSED 64/64 BF16 BIT-EXACT! timed=64 p50_step=28.6 us mean=29.6 us p95=30.7 us | lookups=0 hits=0 misses=0 misses/step=0.00 evict=0 flush=0 spans=0 | gpu_wait=0.00 us/step
+=== spill bs=8 init_len=1024 hbm_slots=7680 topk=64 warmup=0 steps=64 trace=a11fed7234358319 ===
+  mode=2 prefill+readback=0.146s prepare=0.072s
+  PASSED 64/64 BF16 BIT-EXACT! timed=64 p50_step=1057.8 us mean=1075.1 us p95=1232.3 us | lookups=32768 hits=9505 misses=23263 misses/step=363.48 evict=23319 flush=120 spans=19058 | gpu_wait=981.60 us/step
+=== pressure bs=8 init_len=4096 hbm_slots=51200 topk=512 warmup=4 steps=40 trace=c650ca90f25b82dc ===
+  mode=2 prefill+readback=0.554s prepare=0.458s
+  PASSED 44/44 BF16 BIT-EXACT! timed=40 p50_step=4032.6 us mean=4040.0 us p95=4263.7 us | lookups=163840 hits=82118 misses=81722 misses/step=2043.05 evict=81802 flush=80 spans=59667 | gpu_wait=3759.25 us/step
+=== 32k bs=32 init_len=32768 hbm_slots=624640 topk=512 warmup=6 steps=40 trace=4e813ba8ed759de4 ===
+  mode=2 prefill+readback=18.036s prepare=5.258s
+  PASSED 46/46 BF16 BIT-EXACT! timed=40 p50_step=1627.4 us mean=1624.8 us p95=1832.7 us | lookups=655360 hits=637480 misses=17880 misses/step=447.00 evict=18200 flush=320 spans=17848 | gpu_wait=1374.83 us/step

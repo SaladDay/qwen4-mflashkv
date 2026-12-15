@@ -12,7 +12,7 @@ build:
 build/libmflash_unified.so: src/mflash_unified_core.cu src/mflash_unified.h src/unified/dram_eviction_policy.hpp src/unified/ngram_ssd_engine.cuh src/unified/pt_delta_builder.hpp src/unified/uva_kernels.cuh | build
 	$(NVCC) -O3 -std=c++17 -shared -Xcompiler -fPIC $(NVCC_WARN_FLAGS) $(NVCC_ARCH) $< -o $@ -lpthread
 
-build/libmflashkv_qwen4.so: src/mflashkv_qwen4_cg.cu | build
+build/libmflashkv_qwen4.so: src/mflashkv_qwen4_cg.cu src/qwen_pack.cuh | build
 	$(NVCC) -O3 -std=c++17 -shared -Xcompiler -fPIC $(NVCC_ARCH) $< -o $@ -lpthread
 
 build/libmflashkv_qwen4_server.so: src/mflash_cg_v2_server.cu | build
@@ -39,3 +39,29 @@ clean:
 	rm -rf build
 
 .PHONY: all test plots clean
+
+# Single-GPU QSA engine with PR #27's local shared target.
+MFLASHKV_ROOT ?= ../MFlashKV
+LOCAL_ARCH ?= sm_120
+LOCAL_DEPTH ?= 1024
+# A non-default page budget gets its own binary, so it cannot replace the 15 GiB build.
+LOCAL_SO = build/libmflashkv_qwen4_local$(if $(LOCAL_PAGES),_$(LOCAL_PAGES)).so
+LOCAL_LIB = $(MFLASHKV_ROOT)/build/cuda-local/$(LOCAL_ARCH)/d$(LOCAL_DEPTH)/libmflashkv_cuda.a
+LRU_LIB = $(MFLASHKV_ROOT)/build/lru/cuda/$(LOCAL_ARCH)/libmflashkv_lru_cuda.a
+
+.PHONY: local
+local: $(LOCAL_SO)
+
+LOCAL_SRC = src/mflashkv_qwen4_local.cu
+LOCAL_DEPS = $(LOCAL_SRC) src/qwen_pack.cuh src/qwen_pure_lru.cuh \
+    $(MFLASHKV_ROOT)/include/mflashkv/lru/cuda.hpp $(LOCAL_LIB) $(LRU_LIB) Makefile
+LOCAL_FLAGS = -O3 -std=c++17 -arch=$(LOCAL_ARCH) -I$(MFLASHKV_ROOT)/include \
+    -DMFLASHKV_CUDA_LOCAL_ONLY -DMFLASHKV_IO_DEPTH=$(LOCAL_DEPTH)
+LOCAL_LINK = $(LOCAL_LIB) $(LRU_LIB) -lcuda
+
+$(LOCAL_SO): $(LOCAL_DEPS) | build
+	$(NVCC) $(LOCAL_FLAGS) -shared -Xcompiler -fPIC \
+	    $(if $(LOCAL_PAGES),-DMFLASHKV_LOCAL_PAGES=$(LOCAL_PAGES)) $< $(LOCAL_LINK) -o $@
+
+build/test_selected: tests/selected_test.cu $(LOCAL_DEPS) | build
+	$(NVCC) $(LOCAL_FLAGS) -Isrc $< $(LOCAL_LINK) -o $@

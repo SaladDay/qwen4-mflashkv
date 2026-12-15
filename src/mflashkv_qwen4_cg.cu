@@ -40,19 +40,14 @@ static inline int sys_io_uring_register(int fd, unsigned opcode, const void *arg
 #define IOSQE_FIXED_FILE (1U << 0)
 #endif
 
-constexpr uint32_t BLOCK_BYTES = 4096U;
-constexpr int NUM_QSA_LAYERS = 10;
-constexpr int MAX_BS = 68;
-constexpr int TOPK_BLKS = 512;
+#include "qwen_pack.cuh"
+
 constexpr int STAGING_BANKS = 2;
 constexpr int MAX_MISS_PER_LAYER = MAX_BS * (TOPK_BLKS + 2); // 32896 blocks (~128.5 MiB/bank)
-constexpr int MAX_LOGICAL_BLKS = 393216;             // 1.57M tokens logical address space per layer
 constexpr int MAX_DECODE_FREE = 4096;                // Pre-reserved HBM decode slots per layer in Mode 3
 constexpr int NUM_IO_WORKERS = 8;
 constexpr int URING_DEPTH = 1024;
 constexpr int FLUSH_RING_CAP = 4096;
-
-__constant__ uint16_t c_fp8_to_bf16_lut[256];
 
 __device__ __forceinline__ uint64_t ld_volatile_sys_u64(const volatile uint64_t *ptr) {
     uint64_t val;
@@ -298,71 +293,6 @@ __global__ void mflash_wait_ready_kernel(
     }
 }
 
-// Residency-Aware Tail Tie-Breaking Kernel (Mode 1/2 only; no-op in Mode 0/3, bscale <= 0, or comp_len <= 512)
-__global__ void mflash_residency_bonus_kernel(
-    int q_idx,
-    int bs,
-    int logits_stride,
-    const float *__restrict__ d_bonus_scale,
-    const int32_t *__restrict__ d_mode,
-    const int32_t *__restrict__ d_page_table,
-    const int32_t *__restrict__ d_req_base_blk,
-    const int32_t *__restrict__ req_slots,
-    const int32_t *__restrict__ comp_lens,
-    float *__restrict__ logits
-) {
-    int mode = *d_mode;
-    if (mode != 1 && mode != 2) return;
-    float bonus_scale = *d_bonus_scale;
-    if (bonus_scale <= 0.0f) return;
-    int b = blockIdx.x;
-    if (b >= bs) return;
-    int clen = comp_lens[b];
-    if (clen <= TOPK_BLKS) return;
-    int r_slot = req_slots[b];
-    if (r_slot <= 0 || r_slot >= MAX_BS) return;
-    int32_t base = d_req_base_blk[r_slot];
-    if (base < 0) return;
-
-    int tid = threadIdx.x;
-    float *row = logits + (size_t)b * (size_t)logits_stride;
-    float local_sum = 0.0f;
-    uint32_t local_cnt = 0U;
-    for (int j = tid; j < clen; j += 256) {
-        float v = row[j];
-        if (v > -1e10f && v < 1e20f) {
-            local_sum += v;
-            ++local_cnt;
-        }
-    }
-    __shared__ float s_sum[256];
-    __shared__ uint32_t s_cnt[256];
-    s_sum[tid] = local_sum;
-    s_cnt[tid] = local_cnt;
-    __syncthreads();
-    for (int stride = 128; stride > 0; stride >>= 1) {
-        if (tid < stride) {
-            s_sum[tid] += s_sum[tid + stride];
-            s_cnt[tid] += s_cnt[tid + stride];
-        }
-        __syncthreads();
-    }
-    __shared__ float s_delta;
-    if (tid == 0) {
-        float mean = (s_cnt[0] > 0U) ? (s_sum[0] / (float)s_cnt[0]) : 0.0f;
-        s_delta = bonus_scale * fmaxf(mean, 0.1f);
-    }
-    __syncthreads();
-    float delta = s_delta;
-    const int32_t *pt_layer = d_page_table + (size_t)q_idx * (size_t)MAX_LOGICAL_BLKS;
-    int lim = min(clen, MAX_LOGICAL_BLKS - base);
-    for (int j = tid; j < lim; j += 256) {
-        if (pt_layer[base + j] >= 0) {
-            row[j] += delta;
-        }
-    }
-}
-
 __global__ void mflash_scatter_mapped_4k_kernel(
     const int32_t *__restrict__ d_mode,
     const uint32_t *__restrict__ d_cur_miss_count,
@@ -381,118 +311,15 @@ __global__ void mflash_scatter_mapped_4k_kernel(
     }
 }
 
-__global__ void mflash_pack_trtllm_kv_kernel(
-    int q_idx,
-    int stride,
-    const int32_t *__restrict__ d_mode,
-    const uint64_t *__restrict__ d_layer_seq,
-    LayerDoorbell *__restrict__ d_doorbells,
-    const uint32_t *__restrict__ d_cur_valid_counts,
-    const uint32_t *__restrict__ d_cur_resolved_slots,
-    uint8_t *__restrict__ d_hbm_pool,
-    uint8_t *__restrict__ d_tail_kv,
-    int32_t *__restrict__ d_page_table,
-    const int32_t *__restrict__ d_req_base_blk,
-    uint32_t *__restrict__ d_decode_free_head,
-    const uint32_t *__restrict__ d_decode_free_pool,
-    const uint8_t *__restrict__ k_new_fp8, // [bs, 2, 256]
-    const uint8_t *__restrict__ v_new_fp8, // [bs, 2, 256]
-    const int32_t *__restrict__ req_slots,
-    const int32_t *__restrict__ seq_lens,
-    uint16_t *__restrict__ packed_k_bf16,  // [bs * stride, 2, 256]
-    uint16_t *__restrict__ packed_v_bf16,  // [bs * stride, 2, 256]
-    int32_t *__restrict__ valid_counts
-) {
-    __shared__ uint16_t s_lut[256];
-    __shared__ uint8_t s_blk[4096];
+struct ClockWriteTail {
+    LayerDoorbell *d_doorbells;
+    int32_t *d_page_table;
+    const int32_t *d_req_base_blk;
+    uint32_t *d_decode_free_head;
+    const uint32_t *d_decode_free_pool;
 
-    int tid = threadIdx.x;
-    s_lut[tid] = c_fp8_to_bf16_lut[tid];
-
-    int b = blockIdx.x;
-    int blk_idx = blockIdx.y;
-    int mode = *d_mode;
-
-    if (mode == 0) {
-        if (blk_idx == 0) {
-            if (tid == 0) valid_counts[b] = 1;
-            size_t base = (size_t)b * (size_t)stride * 512ULL;
-            for (int e = tid; e < 512; e += 256) {
-                packed_k_bf16[base + e] = 0;
-                packed_v_bf16[base + e] = 0;
-            }
-        }
-        return;
-    }
-
-    uint32_t cnt_b = d_cur_valid_counts[b];
-
-    if (blk_idx < TOPK_BLKS) {
-        if ((uint32_t)blk_idx >= cnt_b) return;
-        __syncthreads();
-        uint32_t hbm_slot = d_cur_resolved_slots[b * TOPK_BLKS + blk_idx];
-        const uint4 *src = (const uint4 *)(d_hbm_pool + (size_t)hbm_slot * 4096ULL);
-        ((uint4 *)s_blk)[tid] = src[tid];
-        __syncthreads();
-
-        size_t row_base = ((size_t)b * (size_t)stride + (size_t)blk_idx * 4ULL) * 512ULL;
-        for (int x = tid; x < 2048; x += 256) {
-            int t = x >> 9;   // 0..3
-            int hd = x & 511; // 0..511
-            uint8_t kf = s_blk[t * 1024 + hd];
-            uint8_t vf = s_blk[t * 1024 + 512 + hd];
-            size_t out_idx = row_base + (size_t)t * 512ULL + hd;
-            packed_k_bf16[out_idx] = s_lut[kf];
-            packed_v_bf16[out_idx] = s_lut[vf];
-        }
-        return;
-    }
-
-    int r_slot = req_slots[b];
-    int slen = seq_lens[b];
-    if (r_slot <= 0 || slen <= 0) {
-        if (tid == 0) valid_counts[b] = 1;
-        size_t base = (size_t)b * (size_t)stride * 512ULL;
-        for (int e = tid; e < 512; e += 256) {
-            packed_k_bf16[base + e] = 0;
-            packed_v_bf16[base + e] = 0;
-        }
-        return;
-    }
-
-    int pos = slen - 1;
-    int tail_idx = pos & 3;
-    int tail_cnt = tail_idx + 1;
-    uint8_t *tail_blk = d_tail_kv + ((size_t)r_slot * (size_t)NUM_QSA_LAYERS + (size_t)q_idx) * 4096ULL;
-
-    const uint8_t *kn = k_new_fp8 + (size_t)b * 512ULL;
-    const uint8_t *vn = v_new_fp8 + (size_t)b * 512ULL;
-    for (int e = tid; e < 512; e += 256) {
-        tail_blk[tail_idx * 1024 + e] = kn[e];
-        tail_blk[tail_idx * 1024 + 512 + e] = vn[e];
-    }
-    __syncthreads();
-
-    ((uint4 *)s_blk)[tid] = ((const uint4 *)tail_blk)[tid];
-    __syncthreads();
-
-    size_t tail_out_base = ((size_t)b * (size_t)stride + (size_t)cnt_b * 4ULL) * 512ULL;
-    int total_tail_elems = tail_cnt * 512;
-    for (int x = tid; x < total_tail_elems; x += 256) {
-        int t = x >> 9;
-        int hd = x & 511;
-        uint8_t kf = s_blk[t * 1024 + hd];
-        uint8_t vf = s_blk[t * 1024 + 512 + hd];
-        size_t out_idx = tail_out_base + (size_t)t * 512ULL + hd;
-        packed_k_bf16[out_idx] = s_lut[kf];
-        packed_v_bf16[out_idx] = s_lut[vf];
-    }
-
-    if (tid == 0) {
-        valid_counts[b] = (int32_t)(cnt_b * 4U + (uint32_t)tail_cnt);
-    }
-
-    if (tail_idx == 3) {
+    __device__ void operator()(int q_idx, int mode, int b, int tid, int r_slot, int pos,
+                               const uint8_t *s_blk, uint8_t *d_hbm_pool) const {
         if (mode == 3) {
             // Mode 3: direct GPU-side HBM allocation + GPU page table update (no CPU wait!)
             __shared__ uint32_t s_new_slot;
@@ -526,7 +353,7 @@ __global__ void mflash_pack_trtllm_kv_kernel(
             }
         }
     }
-}
+};
 
 // ======================== Multi-Queue io_uring + Async Flush + CLOCK Engine ========================
 
@@ -711,7 +538,7 @@ struct MFlashCGEngineV2 {
     uint8_t *d_staging = nullptr;
 
     int32_t *d_mode = nullptr;
-    float *d_bonus_scale = nullptr;
+    QwenBonus *d_bonus = nullptr;
     int32_t current_mode = 0;
     uint64_t *d_layer_seq = nullptr;
     uint64_t *d_wait_ns = nullptr;
@@ -1006,40 +833,6 @@ static uint32_t clock_alloc_slot(MFlashCGEngineV2 *e, int q_idx, int32_t new_log
     return victim_gslot;
 }
 
-static void drain_flushes_spill(MFlashCGEngineV2 *e, int q_idx, std::vector<uint32_t> *out_scatter_slots, uint8_t *staging_bank_base, uint32_t *staging_count) {
-    LayerDoorbell *db = &e->h_doorbells[q_idx];
-    uint32_t *lba_layer = &e->h_lba_table[(size_t)q_idx * (size_t)MAX_LOGICAL_BLKS];
-    uint16_t d16 = e->disp16;
-
-    for (int b = 0; b < MAX_BS; ++b) {
-        uint64_t fseq = *(volatile uint64_t *)&db->slot_flush_seq[b];
-        if (fseq > e->last_flush_seq[q_idx][b]) {
-            std::atomic_thread_fence(std::memory_order_acquire);
-            int32_t r_slot = db->flush_req_slots[b];
-            int32_t bid = db->flush_blk_idx[b];
-            if (r_slot > 0 && r_slot < MAX_BS && bid >= 0) {
-                int32_t lidx = e->req_base_blk[r_slot] + bid;
-                if (lidx >= 0 && lidx < MAX_LOGICAL_BLKS) {
-                    if (e->ssd_cursor >= e->num_ssd_blocks) e->ssd_cursor = 0;
-                    uint32_t lba = (uint32_t)(e->ssd_cursor++);
-                    lba_layer[lidx] = lba;
-
-                    // Immediate Write-Allocate into HBM staging (scattered on GPU before pack!)
-                    if (staging_bank_base != nullptr && out_scatter_slots != nullptr && staging_count != nullptr) {
-                        uint32_t slot = clock_alloc_slot(e, q_idx, lidx, d16, 5, (bid < 16) ? 1 : 0);
-                        uint32_t idx = (*staging_count)++;
-                        memcpy(staging_bank_base + (size_t)idx * BLOCK_BYTES, db->flush_data[b], BLOCK_BYTES);
-                        out_scatter_slots->push_back(slot);
-                    }
-                    // Async SSD flush completely off critical path
-                    enqueue_async_flush(e, lba, db->flush_data[b]);
-                }
-            }
-            e->last_flush_seq[q_idx][b] = fseq;
-        }
-    }
-}
-
 static void process_doorbell(MFlashCGEngineV2 *e, int q_idx, uint64_t pseq) {
     std::atomic_thread_fence(std::memory_order_acquire);
     LayerDoorbell *db = &e->h_doorbells[q_idx];
@@ -1324,8 +1117,8 @@ void *mflash_cg_create(
 
     cudaMalloc((void **)&e->d_mode, sizeof(int32_t));
     cudaMemset(e->d_mode, 0, sizeof(int32_t));
-    cudaMalloc((void **)&e->d_bonus_scale, sizeof(float));
-    cudaMemset(e->d_bonus_scale, 0, sizeof(float));
+    cudaMalloc((void **)&e->d_bonus, sizeof(QwenBonus));
+    cudaMemset(e->d_bonus, 0, sizeof(QwenBonus));
     cudaMalloc((void **)&e->d_layer_seq, NUM_QSA_LAYERS * sizeof(uint64_t));
     cudaMemset(e->d_layer_seq, 0, NUM_QSA_LAYERS * sizeof(uint64_t));
     cudaMalloc((void **)&e->d_wait_ns, NUM_QSA_LAYERS * sizeof(uint64_t));
@@ -1394,7 +1187,7 @@ void mflash_cg_destroy(void *handle) {
     if (e->h_staging) { cudaHostUnregister(e->h_staging); free(e->h_staging); }
     if (e->h_doorbells) { cudaHostUnregister(e->h_doorbells); free(e->h_doorbells); }
     if (e->d_mode) cudaFree(e->d_mode);
-    if (e->d_bonus_scale) cudaFree(e->d_bonus_scale);
+    if (e->d_bonus) cudaFree(e->d_bonus);
     if (e->d_layer_seq) cudaFree(e->d_layer_seq);
     if (e->d_wait_ns) cudaFree(e->d_wait_ns);
     if (e->d_steps) cudaFree(e->d_steps);
@@ -1422,7 +1215,7 @@ void mflash_cg_set_mode(void *handle, int32_t mode) {
 
 void mflash_cg_set_residency_bonus(void *handle, float bonus_scale) {
     MFlashCGEngineV2 *e = (MFlashCGEngineV2 *)handle;
-    cudaMemcpy(e->d_bonus_scale, &bonus_scale, sizeof(float), cudaMemcpyHostToDevice);
+    cudaMemcpy(&e->d_bonus->scale, &bonus_scale, sizeof(float), cudaMemcpyHostToDevice);
     cudaDeviceSynchronize();
 }
 
@@ -1878,13 +1671,11 @@ void mflash_cg_apply_residency_bonus(
     (void)bonus_scale;
     MFlashCGEngineV2 *e = (MFlashCGEngineV2 *)handle;
     cudaStream_t st = (cudaStream_t)(uintptr_t)stream_raw;
-    mflash_residency_bonus_kernel<<<bs, 256, 0, st>>>(
-        q_idx, bs, logits_stride, e->d_bonus_scale,
-        e->d_mode, e->d_page_table, e->d_req_base_blk,
+    apply_residency(q_idx, bs, logits_stride, e->d_bonus,
+        e->d_mode, e->d_page_table + q_idx * MAX_LOGICAL_BLKS, e->d_req_base_blk,
         (const int32_t *)(uintptr_t)d_req_slots_ptr,
         (const int32_t *)(uintptr_t)d_comp_lens_ptr,
-        (float *)(uintptr_t)d_logits_ptr
-    );
+        (float *)(uintptr_t)d_logits_ptr, st);
 }
 
 void mflash_cg_post_prefetch(
@@ -1944,11 +1735,11 @@ void mflash_cg_finish_and_pack(
 
     dim3 grid((unsigned)bs, (unsigned)(TOPK_BLKS + 1), 1U);
     mflash_pack_trtllm_kv_kernel<<<grid, 256, 0, st>>>(
-        q_idx, stride, e->d_mode, e->d_layer_seq, e->d_doorbells,
+        q_idx, stride, e->d_mode,
+        ClockWriteTail{e->d_doorbells, e->d_page_table, e->d_req_base_blk,
+                       e->d_decode_free_head, e->d_decode_free_pool},
         e->d_cur_valid_counts, e->d_cur_resolved_slots,
         e->d_hbm_pool, e->d_tail_kv,
-        e->d_page_table, e->d_req_base_blk,
-        e->d_decode_free_head, e->d_decode_free_pool,
         (const uint8_t *)(uintptr_t)d_k_new_fp8_ptr,
         (const uint8_t *)(uintptr_t)d_v_new_fp8_ptr,
         (const int32_t *)(uintptr_t)d_req_slots_ptr,

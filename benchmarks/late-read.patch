@@ -1,0 +1,14 @@
+--- a/src/mflashkv_qwen4_local.cu
++++ b/src/mflashkv_qwen4_local.cu
+@@ -338,4 +338,5 @@
+ void consume_read(Engine* e, cudaStream_t st, Consume consume) {
+     e->run([&] {
++        e->post(Operation::Read, st);
+         e->wait(st);
+         consume(e->d);
+@@ -487,5 +488,4 @@
+         e->planner.plan(q, bs, stride, ids, rows, seq, &d->mode, d->bases, e->pool, d->requests,
+                         &d->count, d->valid, d->resolved, d->tails, &d->stats, st);
+-        e->post(Operation::Read, st);
+     });
+ }

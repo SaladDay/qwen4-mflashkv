@@ -1,0 +1,8 @@
+FlashInfer QSA for the SM120 benchmark
+
+The files in exp/ are the existing compatibility layer from the benchmark handoff.
+FlashInfer contributors retain the copyright shown in each source. They are
+provided under the Apache License 2.0 included here. The handoff extracts
+the sparse paged QSA kernel at 4dccc37c68803818aa5b4bc2a765532fbe58d5a7,
+uses local header and JIT source paths, and exposes the callable through
+bridge.py for the measured FlashInfer 0.7.4 image.

@@ -1,0 +1,114 @@
+{
+  "128": {
+    "epochs": {
+      "3": 10,
+      "7": 11,
+      "11": 12,
+      "15": 12,
+      "19": 11,
+      "23": 12,
+      "27": 12,
+      "31": 12,
+      "35": 12,
+      "39": 12
+    },
+    "layers": {
+      "3": "5dde76032fe4ab6683c992dfefec2bc03def0bbd9d03051dc3511367671feb93",
+      "7": "62bc6a0343facd84fc56cb45c99536fbb2994ca566434dcdb844411b541ebb97",
+      "11": "12d3bbb7c0f5be1db682e8f1dbe462a5237f1717b10e9bedd2e8aca5866d6bc0",
+      "15": "ad621cc955b14724219618c4a09321df9450583ac0129870f77eabc31b67b481",
+      "19": "d59657a7d44006366c0bc0ac55c15a7e9fc52ff7455128ef790eeae72fb02005",
+      "23": "930830f59947dda9db9a3ea8c3b4cacabb6a8e9009a3533dbf03a71cec33181a",
+      "27": "92f0f14043a101910cbc737029fd466506725ff996f90ac09b9fad998135a01b",
+      "31": "2b03ee1985592baab6a4169c6b917351770768f7cb4a910613c82dddfbcc5fa3",
+      "35": "8b8e1ac4f2532b1ec2231beaf88984d4df2270cfcdae3837ea63e5a4d2ec2c59",
+      "39": "7a4f7b489c1888658029840e8af9046c1443a14402f9612f08e4a488b7fa1b67"
+    },
+    "manifest": "ed04ec2a0eaaaf9972a7257c71945af8350b9f9fae7f465bf97c916d98859465",
+    "sha256": "d053d03ceda05bcd313e1b536f72c98072d930da87040da4a816aeeb6d956b37"
+  },
+  "512": {
+    "epochs": {
+      "3": 10,
+      "7": 11,
+      "11": 12,
+      "15": 12,
+      "19": 11,
+      "23": 11,
+      "27": 12,
+      "31": 12,
+      "35": 12,
+      "39": 12
+    },
+    "layers": {
+      "3": "48a170b2dfbdef12b44f7348c9848f7da9a9c88532450fb1b9bdf4355d317c51",
+      "7": "9337807ed5dbfeeb306d54c461365e33115c2a06f3c97238d34d22a7b0866b9a",
+      "11": "3391318253fd47af7115c07cd571a2c417ea679b333f94c836275911735f616f",
+      "15": "8c1ac748afdda3b1b1ee4bf96f030fdde9b6dcc61b9ef99d9505fb7413390731",
+      "19": "2591194d2c147a5d85884ea422cafb02305993d9f5460cacc9dc54d67f7b9b58",
+      "23": "889f2db6b9862e68d26f91fc02b1f1dc136fb693f0fc6262de81ed8cb9d48372",
+      "27": "96f17d0cde73fdd5bd679c4ee1afd075be509c6848827d96a2e11cdf5158e60f",
+      "31": "2afdc6f090ffd9403a92d4042d12342d84b775c72e8440cc496484820788d015",
+      "35": "26dd1a665d9f17103e4d6198891ad3d893fc2f68a5b7b68529645f5ea81a35d4",
+      "39": "d6777ab33844c3585bfe93fbaf52abf0907e4628df61bddee5e6973bd0c89198"
+    },
+    "manifest": "ed04ec2a0eaaaf9972a7257c71945af8350b9f9fae7f465bf97c916d98859465",
+    "sha256": "d0b450a6bb4b3e7557096e116890d03ab1c2739982ccac35cfe685df1535b384"
+  },
+  "2048": {
+    "epochs": {
+      "3": 10,
+      "7": 12,
+      "11": 12,
+      "15": 12,
+      "19": 12,
+      "23": 11,
+      "27": 12,
+      "31": 12,
+      "35": 12,
+      "39": 12
+    },
+    "layers": {
+      "3": "e5fa90cc5caeb1cdd813de5daa58066a507152baa2323ef41efea54de8bae4b7",
+      "7": "28898abdc2feff4d9d9409e4c95a8baf56f0aab13f42b57fee9c56f85bd20ade",
+      "11": "449634215f1a8b4c55e92455caf8550543211db80228c41d6f66d3a1406850f7",
+      "15": "6884f69e59c6f24c38a60e0cf8f2b9af98864f1a572bb636481f88c724415b5b",
+      "19": "1ab007ca745e0205bf6477cc3f67302e669c3a6e1c308639f7dff0788da0c594",
+      "23": "c11be9b7df6f296e323b847750d2bab2dd4e5cc053caa432a10ab0ae10baa547",
+      "27": "5ffa9774018a5e8df781eda41fb42fd85a4ed17eb2fe5aa3a97429dcb7889100",
+      "31": "4aa97ce418d09dd536cea8d5774f51028e29da3141af0680f7677b62bc6219b7",
+      "35": "e584fb75e02460aef6e7fc7647803b6559a37187b1029f40292a0eb01dbb7166",
+      "39": "9c51b55da66be4c0fb7843436789d826aa318bee134fe5d614be814ec51a04ac"
+    },
+    "manifest": "ed04ec2a0eaaaf9972a7257c71945af8350b9f9fae7f465bf97c916d98859465",
+    "sha256": "ef030dc3b40554a523350cee08b34877cae4a6fbe5448871418b7fdc5340dae0"
+  },
+  "4096": {
+    "epochs": {
+      "3": 10,
+      "7": 12,
+      "11": 12,
+      "15": 12,
+      "19": 11,
+      "23": 11,
+      "27": 12,
+      "31": 12,
+      "35": 11,
+      "39": 12
+    },
+    "layers": {
+      "3": "4ce133507b703f9af5be4720b1b8936d81d19e00214c746bb96a06d32ae697c5",
+      "7": "34ceb69e87f57d7563af77abd579bec10d4f1bb024370460bd6d50f7ffcf1c66",
+      "11": "be87603edc020ebdb46d99a4f9795410553a49f8dadb22e0c2409347b637277b",
+      "15": "317cd1a3b748ebe4d9b9e60388280bd71880930a8743c9a89a644a899a0d0e69",
+      "19": "e7edf8ceeb9b6a50fc9897a70fc7e1e7a6b2361b61b072a6d46230115e9d4c9a",
+      "23": "76f3d92979af0844e3e72b22511ab31cd3fa356dbba5c1de349496ee9a919543",
+      "27": "4475345d7c3a629e78522b458c6f4b5abfe28e6f4b6194ae18991358d5d002dd",
+      "31": "9035bf674f073f594dc757e86d3a9a19c744eaed3b690867a667e09bbd8d3ff6",
+      "35": "0857f77bcea05471ce13e62293ee622c26d4655c0574a34befbbb6b1a70fa0d0",
+      "39": "dc64e32aac755d372d94d88aaa81426456b938ebccaaf9fd80c1861e40eb85b2"
+    },
+    "manifest": "ed04ec2a0eaaaf9972a7257c71945af8350b9f9fae7f465bf97c916d98859465",
+    "sha256": "2b1e512165da76afe2a6b688e03b24e7a58f9ffa4e3732688e863d782016f455"
+  }
+}

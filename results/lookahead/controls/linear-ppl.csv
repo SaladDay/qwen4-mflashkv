@@ -1,0 +1,4 @@
+baseline,run,context,chunk,requests,tokens,native_ppl,local_ppl,relative_change_pct,paired_bootstrap_low_pct,paired_bootstrap_high_pct,read_MiB_step
+f32ref8,c32q80u,262144,8192,32,8160,5.192559,5.199534,0.134311,-0.393074,0.633905,33.328860
+f32ref8,sgppl,262144,8192,32,8160,5.192559,5.199497,0.133608,-0.496984,0.749294,23.397181
+sgref,sgppl,262144,8192,32,8160,5.196474,5.199497,0.058173,-0.460822,0.590004,23.397181

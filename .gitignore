@@ -4,6 +4,7 @@ cache/*
 *.o
 *.pt
 !cache/lookahead_adapters_m3.pt
+!cache/qwen4-l3.safetensors
 *.bin
 *.pdf
 __pycache__/

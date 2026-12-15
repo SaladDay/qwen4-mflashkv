@@ -1,0 +1,31 @@
+--- a/scripts/bench_fullcard_sglang.py
++++ b/scripts/bench_fullcard_sglang.py
+@@ -224,3 +224,2 @@
+         self.adapters = adapters or {}
+-        self.last_query = None
+         self.index_stream = None
+@@ -279,6 +278,2 @@
+             self.qsa_comp_dtype = pool.qsa_compressed_dtype
+-            from lookahead import Lookahead
+-            if self.local and isinstance(self.adapters[QSA_LAYERS[0]], Lookahead):
+-                # Fixed-batch graphs keep rows in request order until reset.
+-                self.last_query = torch.zeros((10, slots, 4, 128), device="cuda", dtype=self.qsa_comp_dtype)
+             self.rope_axis_maps = {
+@@ -330,4 +325,2 @@
+         self.tail_kv.zero_()
+-        if self.last_query is not None:
+-            self.last_query.zero_()
+         if self.next_ids is not None:
+@@ -539,7 +532,2 @@
+                             ).to(torch.int32)
+-                            if ctrl.last_query is not None:
+-                                # Average in rotated query space, before the single index scan.
+-                                prior = ctrl.last_query[_q_idx, :bs]
+-                                pred = q_pred[:, :4]
+-                                pred.copy_(torch.lerp(pred.float(), prior.float(), .5))
+                             blk_pred = select_blocks(
+@@ -609,4 +597,2 @@
+                         torch.cuda.current_stream().wait_stream(ctrl.index_stream)
+-                    if ctrl.last_query is not None:
+-                        ctrl.last_query[_q_idx, :num_valid].copy_(q[:, :4])
+                     _idx.update_key_state_and_compress(
