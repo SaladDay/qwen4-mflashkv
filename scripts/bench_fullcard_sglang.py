@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Fixed-batch SGLang replay for Qwen4.
 
-With --matrix, offload_m3_v2 predicts at L−3, offload_prev reuses the last
-query, and offload_m0_v2 waits for the current selector. Local runs overwrite
+With --matrix, offload_native moves QSA selection ahead by --early-index layers.
+The controls predict at L−3 (offload_m3_v2), reuse the last query (offload_prev)
+or wait for QSA (offload_m0_v2). Local runs overwrite
 the active Shared NVMe target. HBM runs do not open a storage link.
 """
 import argparse
@@ -85,6 +86,9 @@ class LookaheadQueryAdapter(nn.Module):
 
 
 def load_adapters(path):
+    if path.startswith("native:"):
+        from lookahead import NativeQuery
+        return {i: NativeQuery(path[7:]) for i in QSA_LAYERS}
     if path.endswith(".safetensors"):
         from lookahead import load_heads
         return load_heads(path, QSA_LAYERS)
@@ -130,6 +134,8 @@ def load_mflash_cg_lib():
         p, i = ctypes.c_void_p, ctypes.c_int
         lib.mflash_cg_load_warm.argtypes = [p, p, i, i, p]
         lib.mflash_cg_load_warm.restype = i
+        lib.mflash_cg_score_resident.argtypes = [p, i, i, i, p, p, p, i, i, i, p, p, p, p]
+        lib.mflash_cg_score_resident.restype = None
         lib.mflash_cg_mask_cold.argtypes = [p, i, i, i, p, p, p, p]
         lib.mflash_cg_mask_cold.restype = None
         lib.mflash_cg_finish_selected_qsa.argtypes = [p, i, i, i, p, p, p, p, p, p, p, p]
@@ -176,12 +182,31 @@ def load_mflash_cg_lib():
     return lib
 
 
+def page_store_metadata(ctrl):
+    # The test library exposes the same Local API but serves pages from mapped RAM.
+    if ctrl is not None and hasattr(ctrl.lib, "mflash_cg_test_pages"):
+        return {"transport": "mapped_host"}
+    return {}
+
+
 def local_blocks(lib):
     return getattr(lib, "mflash_cg_local_blocks", lambda: LOCAL_SSD_BLOCKS)()
 
 
 def max_batch(lib):
     return getattr(lib, "mflash_cg_local_max_batch", lambda: 64)()
+
+
+def check_local_batch(lib, hbm_slots, batch, context, outputs):
+    """Check the disk reservation and the simultaneous working set before raw I/O."""
+    if not hasattr(lib, "mflash_cg_uses_local") or not 0 < batch <= max_batch(lib):
+        raise ValueError("Expected the Local target with enough request slots")
+    # Registration reserves at least 512 output tokens plus 64 pages per request.
+    per_request = (context + 3) // 4 + max(128, (outputs + 3) // 4) + 64
+    if batch * per_request > local_blocks(lib) // len(QSA_LAYERS):
+        raise ValueError("Batch exceeds the Local KV address space")
+    if hbm_slots // len(QSA_LAYERS) < batch * 513:
+        raise ValueError("Insufficient GPU slots for the selected pages and tails")
 
 
 def create_engine(lib, path, num_blocks, hbm_pool, tail_kv, use_lookahead, extra_pages=0):
@@ -211,11 +236,16 @@ def alloc_aligned_u8(n_bytes: int):
 
 
 class MFlashCGController:
+    writeback_for_replay = False
+
     def __init__(self, model_runner, lib, hbm_slots: int, use_lookahead: bool, adapters: dict,
                  residency_bonus: float = 0.0, use_bonus_hook: bool = False, ssd_ngram: bool = False):
         self.model_runner = model_runner
         self.lib = lib
+        self.early = getattr(model_runner, "early_index", None)
         self.local = hasattr(lib, "mflash_cg_uses_local")
+        if self.early and not self.local:
+            raise ValueError("The early index requires the Local backend")
         slots = max_batch(lib) + 4
         self.hbm_slots = int(hbm_slots)
         self.use_lookahead = bool(use_lookahead)
@@ -224,8 +254,7 @@ class MFlashCGController:
         self.index_stream = None
         if self.local and self.adapters:
             self.index_stream = torch.cuda.Stream()
-            weight = next(self.adapters[QSA_LAYERS[0]].parameters())
-            self.index_input = weight.new_empty((slots, 2048))
+            self.index_input = torch.empty((slots, 2048), dtype=torch.bfloat16, device="cuda")
         self.residency_bonus = float(residency_bonus)
         self.use_bonus_hook = bool(use_bonus_hook or self.residency_bonus > 0.0)
         self.offload_active = True
@@ -241,8 +270,8 @@ class MFlashCGController:
         self.tail_kv = self.all_pages[self.hbm_slots:].view(slots, 10, 4, 2, 2, 256)
         self.window = None
         if self.local:
-            from page_window import PageWindow
-            self.window = PageWindow(self)
+            from page_window import PageWindow, StreamingWindow
+            self.window = StreamingWindow(self) if self.early else PageWindow(self)
             from flashinfer.sparse import qsa_sparse_paged_attention
             self.sparse_qsa = qsa_sparse_paged_attention
             self.k_view, self.v_view = self.all_pages.view(torch.float8_e4m3fn).unbind(2)
@@ -256,6 +285,7 @@ class MFlashCGController:
         if ssd_ngram:
             from ssd_embedding import setup
             setup(self, os.environ["QWEN4_MODEL_PATH"])
+        self.request_reserve = 512
         self.next_expected_tokens = 16384
         self.force_spill = 0
         self.active_mode = 0
@@ -275,14 +305,13 @@ class MFlashCGController:
             self.dummy_qk_buf = torch.zeros((10, slots, 640), dtype=torch.bfloat16, device="cuda")
             self.dummy_topk = torch.full((slots, 512), -1, dtype=torch.int32, device="cuda")
             self.qsa_comp_dtype = pool.qsa_compressed_dtype
-            from lookahead import Lookahead
-            if self.local and isinstance(self.adapters[QSA_LAYERS[0]], Lookahead):
+            if self.local and not isinstance(self.adapters[QSA_LAYERS[0]], LookaheadQueryAdapter):
                 # Fixed-batch graphs keep rows in request order until reset.
                 self.last_query = torch.zeros((10, slots, 4, 128), device="cuda", dtype=self.qsa_comp_dtype)
             self.rope_axis_maps = {
                 lid: self.layers[lid].indexer._rope_axis_map(torch.device("cuda")) for lid in QSA_LAYERS
             }
-        elif self.use_lookahead:
+        elif self.use_lookahead and not self.early:
             self.initial_ids = torch.arange(512, dtype=torch.int32, device="cuda")
             self.next_ids = self.initial_ids.expand(len(QSA_LAYERS), slots, -1).clone()
 
@@ -344,6 +373,7 @@ class MFlashCGController:
 
     def begin_sweep(self, bs, seq_len, reserve):
         self.next_expected_tokens = seq_len
+        self.request_reserve = max(512, 4 * reserve)
         if self.window:
             self.window.hits = self.window.reads = 0
             self.seed_pages = None
@@ -371,6 +401,10 @@ class MFlashCGController:
         last.scatter_reduce_(0, index.flatten(), pos.expand_as(bids).flatten(), "amax")
         # Break ties by lower block ID. Seed PureLRU from oldest to newest.
         priority = last[1:] * n + torch.arange(n - 1, -1, -1, device=bids.device, dtype=torch.int32)
+        # A short request may fit entirely in its share of a ragged batch.
+        if n < len(ids):
+            ids[n:].fill_(-1)
+            ids = ids[:n]
         scores, blocks = priority.topk(len(ids))
         ids.copy_(torch.where(scores >= 0, blocks, -1).flip(0))
 
@@ -385,7 +419,8 @@ class MFlashCGController:
             self.warm_ids = None
         else:
             self.active_mode = self.lib.mflash_cg_prepare_decode(
-                self.eng, arr.ctypes.data, len(arr), reserve_decode_blks, int(self.force_spill),
+                self.eng, arr.ctypes.data, len(arr), reserve_decode_blks,
+                int(self.force_spill or self.writeback_for_replay),
             )
         if self.active_mode < 0:
             raise RuntimeError(f"mflash_cg_prepare_decode failed with error {self.active_mode}")
@@ -418,6 +453,24 @@ class MFlashCGController:
             "spans": spans,
         }
 
+    def score_resident(self, layer, query, keys, table, lengths, rows, width):
+        batch = query.shape[0]
+        if (query.shape != (batch, 8, 128) or keys.shape[2:] != (1, 128)
+                or query.dtype != torch.float8_e4m3fn or keys.dtype != query.dtype
+                or table.shape[0] != batch or table.shape[1] * keys.shape[1] < width
+                or lengths.numel() != batch or rows.numel() != batch or not keys.is_contiguous()):
+            raise ValueError(f"Unexpected FP8 QSA layout: {query.shape}, {keys.shape}, {table.shape}, {width}")
+        query = query.contiguous()
+        table = table.int().contiguous()
+        rows = rows.contiguous()
+        logits = torch.empty((batch, width), device=query.device, dtype=torch.float32)
+        self.lib.mflash_cg_score_resident(
+            self.eng, layer, batch, width, query.data_ptr(), keys.data_ptr(), table.data_ptr(),
+            table.shape[1], keys.shape[1], keys.shape[0], lengths.data_ptr(), rows.data_ptr(),
+            logits.data_ptr(), torch.cuda.current_stream().cuda_stream,
+        )
+        return logits
+
     def _install_hooks(self):
         ctrl = self
         from sglang.kernels.ops.attention.fast_topk import fast_topk
@@ -436,6 +489,11 @@ class MFlashCGController:
                     q_for_score, comp_cache, page_table, pre_comp_lens, max_model_len,
                     lpos, seq_lens, defer_expansion=True,
                 )
+            pre_i32 = pre_comp_lens.int().contiguous()
+            if resident_only and ctrl.next_ids is None:
+                logits = ctrl.score_resident(q_idx, q_for_score, comp_cache, page_table, pre_i32,
+                                             row_reqs, max_model_len)
+                return fast_topk(logits, pre_i32, topk=idx_mod.block_topk, row_starts=None)
             logits = qsa_mqa_decode(
                 q_for_score,
                 comp_cache,
@@ -444,7 +502,6 @@ class MFlashCGController:
                 max_model_len,
                 min_scored_len=idx_mod.block_topk,
             )
-            pre_i32 = pre_comp_lens.to(torch.int32)
             args = (ctrl.eng, q_idx, q_for_score.shape[0], logits.shape[1],
                     logits.data_ptr(), pre_i32.data_ptr(), row_reqs.data_ptr())
             stream = torch.cuda.current_stream().cuda_stream
@@ -463,6 +520,18 @@ class MFlashCGController:
             # Join after the FFN, before the next lookahead reuses the I/O batch.
             if ctrl.offload_active and kwargs["forward_batch"].forward_mode.is_decode():
                 ctrl.lib.mflash_cg_wait_writeback(ctrl.eng, torch.cuda.current_stream().cuda_stream)
+
+        def post_early(ids, batch, *, lid, q_idx):
+            meta = get_qsa_indexer_metadata(ctrl.full_backend, lid, batch)
+            lengths = meta.sequence_lengths.to(torch.int32)
+            req = meta.req_pool_indices if meta.req_pool_indices is not None else batch.req_pool_indices
+            req = req.to(torch.int32)
+            if ids.shape != (len(lengths), 512) or not ids.is_contiguous() or ids.dtype != torch.int32:
+                raise ValueError("Expected 512 unexpanded QSA page IDs per request")
+            ctrl.lib.mflash_cg_post_prefetch(
+                ctrl.eng, q_idx, 2, len(lengths), 512, ids.data_ptr(),
+                req.data_ptr(), lengths.data_ptr(), torch.cuda.current_stream().cuda_stream,
+            )
 
         def prefetch_previous(layer, args, kwargs, *, lid, q_idx):
             batch = kwargs["forward_batch"]
@@ -483,19 +552,33 @@ class MFlashCGController:
                 target_lid = lid + 3
                 if target_lid in QSA_TO_IDX and target_lid in ctrl.adapters:
                     orig_ffn_prep = layer.ffn_boundary.prepare
+                    residual_tap = getattr(ctrl.adapters[target_lid], "tap", None) == "residual"
+                    if residual_tap:
+                        # Reuse the target mixer at L−3. Never call it twice during prefill.
+                        mix = layer.mlp_hyper_connection.mix
+
+                        def read(residual, *args, _mix=mix, _target=self.layers[target_lid], **kw):
+                            if ctrl.read_early:
+                                ctrl.early_input = _target.attn_hyper_connection.mix(residual)[0]
+                            return _mix(residual, *args, **kw)
+
+                        layer.mlp_hyper_connection.mix = read
 
                     @functools.wraps(orig_ffn_prep)
                     def wrap_ffn_prep(
                         hidden_states, forward_batch,
-                        _orig=orig_ffn_prep, _tgt=target_lid, _q_idx=QSA_TO_IDX[target_lid]
+                        _orig=orig_ffn_prep, _tgt=target_lid, _q_idx=QSA_TO_IDX[target_lid], _res=residual_tap
                     ):
+                        decode = ctrl.offload_active and forward_batch.forward_mode.is_decode()
+                        ctrl.read_early = _res and decode
                         out = _orig(hidden_states, forward_batch)
-                        if not ctrl.offload_active or not forward_batch.forward_mode.is_decode():
+                        if not decode:
                             return out
 
                         idx_meta = get_qsa_indexer_metadata(ctrl.full_backend, _tgt, forward_batch)
                         bs = idx_meta.sequence_lengths.shape[0]
-                        h_la = out[:bs]
+                        h_la = (ctrl.early_input if _res else out)[:bs]
+                        ctrl.early_input = None
                         if ctrl.index_stream is not None:
                             # The FFN can reuse its input before lookahead finishes.
                             h_la = ctrl.index_input[:bs].copy_(h_la)
@@ -575,6 +658,14 @@ class MFlashCGController:
 
                     layer._prepare_qkv_gate = prepare_gate
 
+                if ctrl.early:
+                    branch = ctrl.early[lid]
+                    branch.stage = functools.partial(ctrl.window.stage, QSA_TO_IDX[lid])
+                    if ctrl.use_lookahead:
+                        # Prefill ends before decode. One side stream serves all ten disjoint lookahead windows.
+                        branch.stream = ctrl.window.io
+                        branch.prefetch = functools.partial(post_early, lid=lid, q_idx=QSA_TO_IDX[lid])
+
                 idx_mod = layer.indexer
                 orig_idx_fwd = idx_mod._forward_impl
                 q_idx = QSA_TO_IDX[lid]
@@ -626,7 +717,7 @@ class MFlashCGController:
                     return select_blocks(
                         _idx, _q_idx, q, comp_cache, page_table, lengths, max_model_len,
                         logical_positions, indexer_metadata.get_seqlens_int32()[:num_valid], row_reqs,
-                        resident_only=ctrl.use_lookahead,
+                        resident_only=ctrl.use_lookahead and not ctrl.early,
                     )
 
                 idx_mod._forward_impl = wrap_idx_fwd
@@ -869,9 +960,11 @@ class MFlashCGController:
                     raise ValueError(f"Invalid request slot: {r_slot}")
                 if q_idx == 0 and pre_l == 0:
                     ctrl.global_req_epoch += 1
+                    if ctrl.early:
+                        ctrl.window.request = r_slot
                     ctrl.slot_to_greq[r_slot] = ctrl.global_req_epoch
                     ctrl.tail_kv[r_slot].zero_()
-                    ctrl.lib.mflash_cg_register_request(ctrl.eng, r_slot, ctrl.global_req_epoch, max(ext_l + 512, ctrl.next_expected_tokens + 512))
+                    ctrl.lib.mflash_cg_register_request(ctrl.eng, r_slot, ctrl.global_req_epoch, max(ext_l, ctrl.next_expected_tokens) + ctrl.request_reserve)
                 greq = ctrl.slot_to_greq[r_slot]
                 kr = k[off : off + ext_l].reshape(ext_l, 2, 256).to(torch.float8_e4m3fn).view(torch.uint8)
                 vr = v[off : off + ext_l].reshape(ext_l, 2, 256).to(torch.float8_e4m3fn).view(torch.uint8)
@@ -886,18 +979,21 @@ class MFlashCGController:
                     ).contiguous()
                     if ctrl.window:
                         ctrl.window.store(q_idx, start_blk, blks)
-                    host_ptr = None
-                    if ctrl.local:
-                        # The synchronous prefill API does not take the SGLang producer stream.
-                        torch.cuda.current_stream().synchronize()
+                    if ctrl.early:
+                        ctrl.window.post(q_idx, blks, start_blk)
                     else:
-                        h_buf = ctrl._ensure_host_buf(n_full * 4096)
-                        h_buf[:] = blks.reshape(-1).cpu().numpy()
-                        host_ptr = h_buf.ctypes.data
-                    rc = ctrl.lib.mflash_cg_write_prefill_blocks(
-                        ctrl.eng, r_slot, greq, q_idx, start_blk, n_full, host_ptr, blks.data_ptr()
-                    )
-                    assert rc == 0, f"write_prefill_blocks rc={rc}"
+                        host_ptr = None
+                        if ctrl.local:
+                            # The synchronous prefill API does not take the SGLang producer stream.
+                            torch.cuda.current_stream().synchronize()
+                        else:
+                            h_buf = ctrl._ensure_host_buf(n_full * 4096)
+                            h_buf[:] = blks.reshape(-1).cpu().numpy()
+                            host_ptr = h_buf.ctypes.data
+                        rc = ctrl.lib.mflash_cg_write_prefill_blocks(
+                            ctrl.eng, r_slot, greq, q_idx, start_blk, n_full, host_ptr, blks.data_ptr()
+                        )
+                        assert rc == 0, f"write_prefill_blocks rc={rc}"
                 if n_rem > 0:
                     ctrl.tail_kv[r_slot, q_idx, :n_rem, 0].copy_(kr[n_full * 4 :])
                     ctrl.tail_kv[r_slot, q_idx, :n_rem, 1].copy_(vr[n_full * 4 :])
@@ -1171,6 +1267,7 @@ def prefill_batch(runner, ctrl, prompts_pool, bs, seq_len, chunk_size, max_new):
     for r in range(bs):
         if ctrl:
             ctrl.warm_row = r
+            ctrl.next_expected_tokens = len(prompts_pool[r])
         nxt_r, _, b_r = chunked_prefill_req(runner, r, prompts_pool[r], chunk_size=chunk_size, max_new=max_new)
         nxt_list.append(nxt_r.reshape(1))
         if acc_batch is None:
@@ -1428,6 +1525,41 @@ def pin_text_embedding(model):
     model.model.embed_tokens = host
 
 
+def check_index_args(parser, args):
+    if args.mode == "offload_native" and args.early_index is None:
+        parser.error("--early-index is required with offload_native")
+    modes = ("offload_native", "hbm", "offload_m0_v2")
+    if args.early_index is not None and args.mode not in modes:
+        parser.error("An early index cannot replace the L−3 predictor")
+    if args.adaptation and args.mode not in (*modes, "offload_m3_v2"):
+        parser.error("Unsupported checkpoint mode")
+
+
+def adaptation_hash(path):
+    if path:
+        with open(path, "rb") as f:
+            return hashlib.file_digest(f, "sha256").hexdigest()
+    model = os.environ.get("QWEN4_MODEL_PATH")
+    if model:
+        notice = os.path.join(model, "mflashkv", "NOTICE")
+        if os.path.isfile(notice):
+            with open(notice) as f:
+                digest, = [s.split(": ", 1)[1].strip() for s in f if s.startswith("Joint checkpoint SHA256: ")]
+            if len(digest) != 64 or len(bytes.fromhex(digest)) != 32:
+                raise ValueError("Invalid checkpoint hash in the exported model")
+            return digest
+
+
+def benchmark_weights(args, adapter=None):
+    """Identify the update and any separately supplied lookahead selector."""
+    digest = adaptation_hash(args.adaptation)
+    if args.mode == "offload_m3_v2" and not args.adaptation:
+        path = adapter or os.environ["MFLASHKV_ADAPTER_PATH"]
+        selector = path if path.startswith("native:") else adaptation_hash(path)
+        return dict(adaptation_sha256=digest, selector=selector)
+    return dict(adaptation_sha256=digest)
+
+
 def load_runner(args, fraction, max_tokens, max_reqs, window, bs_capture):
     global Req, SamplingParams
     from sglang.benchmark.one_batch import (
@@ -1498,6 +1630,9 @@ def load_runner(args, fraction, max_tokens, max_reqs, window, bs_capture):
             if args.fp8_linear:
                 from linear_fp8 import install
                 install(self.model, args.fp8_linear)
+            if getattr(args, "early_index", None) is not None or getattr(args, "adaptation", None):
+                from early_index import install
+                self.early_index = install(self.model, args.early_index, QSA_LAYERS, args.adaptation)
             torch.cuda.empty_cache()
             return allocate(self, *a, **kw)
 
@@ -1521,6 +1656,7 @@ def main():
             "hbm",
             "hbm_iso1m",
             "offload_m3_v2",
+            "offload_native",
             "offload_m3_16k_1m",
             "offload_m3_iso1m",
             "offload_m0_v2",
@@ -1551,7 +1687,12 @@ def main():
     parser.add_argument("--calib-bonuses", type=str, default="")
     parser.add_argument("--ssd-ngram", action="store_true",
                         help="Store the FP8 N-gram table after the Local KV area (M3 matrix only)")
+    parser.add_argument("--early-index", type=int, choices=(0, 1, 2), help="Layers ahead of QSA (0 keeps the index at attention)")
+    parser.add_argument("--adaptation")
     args = parser.parse_args()
+    check_index_args(parser, args)
+    if (args.early_index is not None or args.adaptation) and not args.matrix:
+        parser.error("Model adaptations require a text matrix")
     if (args.mode == "offload_prev" or args.prefill_chunk) and not args.matrix:
         parser.error("Previous-query prefetch and --prefill-chunk require --matrix")
     if (args.host_input or args.prompt_dir) and not args.matrix:
@@ -1570,21 +1711,18 @@ def main():
         out = os.environ.get("MFLASHKV_OUT_JSON")
         if not out or os.path.lexists(out):
             parser.error("--matrix requires a fresh MFLASHKV_OUT_JSON path")
-        if args.mode not in ("hbm", "offload_prev", "offload_m3_v2", "offload_m0_v2"):
-            parser.error("--matrix requires hbm, offload_prev, offload_m3_v2 or offload_m0_v2")
+        if args.mode not in ("hbm", "offload_prev", "offload_m3_v2", "offload_m0_v2", "offload_native"):
+            parser.error("Choose a supported text matrix mode")
         if not math.isfinite(args.residency_bonus) or args.residency_bonus < 0:
             parser.error("Expected a nonnegative, finite residency bonus")
         if not 1 <= args.max_reqs <= 128:
             parser.error("Choose 1 to 128 requests")
         if args.mode != "hbm":
             lib = load_mflash_cg_lib()
-            if not hasattr(lib, "mflash_cg_uses_local"):
-                parser.error("Offloaded matrix runs require the Local library")
             if args.ssd_ngram and not hasattr(lib, "mflash_cg_write_ngram"):
                 parser.error("Rebuild the Local library to use --ssd-ngram")
             if args.max_reqs > max_batch(lib):
                 parser.error("Rebuild the Local library for this batch size")
-            layer_pages = local_blocks(lib) // len(QSA_LAYERS)
         cells = []
         for spec in args.matrix.split(","):
             try:
@@ -1595,11 +1733,7 @@ def main():
                 parser.error(f"Unsupported context or batch: {spec}")
             ctx = min(k * 1024, 1048064)
             if args.mode != "hbm":
-                # Registration reserves an extra 512 tokens and 64 four-token pages per request.
-                if bs * (ctx // 4 + 192) > layer_pages:
-                    parser.error(f"Matrix cell exceeds the Local address space: {spec}")
-                if args.hbm_slots // len(QSA_LAYERS) < bs * 513:
-                    parser.error(f"Insufficient slots for the selected pages and tails: {spec}")
+                check_local_batch(lib, args.hbm_slots, bs, ctx, 256)
             cells.append((ctx, bs))
 
     holder = {}
@@ -1608,11 +1742,11 @@ def main():
     filename = "qwen4-l3.safetensors" if args.matrix else "lookahead_adapters_m3.pt"
     adapter_path = os.environ.get("MFLASHKV_ADAPTER_PATH", os.path.join(REPO_ROOT, "cache", filename))
     if not is_hbm:
-        adapters = load_adapters(adapter_path) if use_la else {}
+        adapters = load_adapters(args.adaptation or adapter_path) if use_la else {}
         apply_mflash_noop_patches(
             holder,
             hbm_slots=args.hbm_slots,
-            use_lookahead=use_la or args.mode == "offload_prev",
+            use_lookahead=use_la or args.mode in ("offload_prev", "offload_native"),
             adapters=adapters,
             residency_bonus=args.residency_bonus,
             force_spill=args.force_spill,
@@ -1649,6 +1783,8 @@ def main():
     info = {
         "mode": args.mode,
         "row_fp8": 71 if args.fp8_linear else 0,
+        "early_index": args.early_index,
+        **benchmark_weights(args, adapter_path),
         "load_s": time.time() - t0,
         "max_total_num_tokens": int(tr.max_total_num_tokens),
         "max_running_requests": int(tr.server_args.max_running_requests),
@@ -1684,14 +1820,14 @@ def main():
         except Exception:
             all_res = {}
 
-    mode_res = {"info": info}
+    mode_res = {"info": info, **page_store_metadata(ctrl)}
 
     if args.matrix:
         # One token from prefill, four cold steps, six warmup steps, 245 timed steps.
         info.update(text_only=True, cold_steps=4, warmup_steps=6, decode_steps=255,
                     host_input=args.host_input, context_length=server_args.context_length,
                     mem_fraction_static=fraction, allocator_reserve=matrix_reserve,
-                    local_pages_per_layer=layer_pages if ctrl else 0,
+                    local_pages_per_layer=local_blocks(ctrl.lib) // len(QSA_LAYERS) if ctrl else 0,
                     ssd_ngram=args.ssd_ngram, paged_prefill=bool(ctrl and ctrl.window))
         mode_res.update(cells=[], complete=False)
         with open(out_path, "x") as output:

@@ -99,9 +99,17 @@ def setup(ctrl, root):
         if not ids.numel():
             return out
         stream = torch.cuda.current_stream()
-        rc = read(ctrl.eng, ids.data_ptr(), out.data_ptr(), ids.numel(), stream.cuda_stream)
+        restore = None
+        rows = out
+        # Prefill can coalesce repeated rows. Decode graphs need fixed-size buffers.
+        if not torch.cuda.is_current_stream_capturing():
+            ids, restore = torch.unique(ids.view(-1), return_inverse=True)
+            rows = out.new_empty((ids.numel(), WIDTH))
+        rc = read(ctrl.eng, ids.data_ptr(), rows.data_ptr(), ids.numel(), stream.cuda_stream)
         if rc:
             raise RuntimeError(f"N-gram read failed: {rc}")
+        if restore is not None:
+            torch.index_select(rows, 0, restore, out=out.view(-1, WIDTH))
         # PLE prefetch runs before layer 0. Its requests share the queue with the first QSA plan.
         ctrl.index_stream.wait_stream(stream)
         return out

@@ -16,6 +16,7 @@ ROWS = Path(__file__).resolve().parents[1] / "results/lookahead/calibration/rows
 WEIGHTS = (0., .2, .35, .5, .65, .8, 1.)
 MIXES = [("blend", a) for a in WEIGHTS] + [("error", a) for a in WEIGHTS[1:]]
 BONUS = (0., .075, .15, .2, .25, .3, .35, .45)
+POLICIES = ("plain", "mild", "bonus", "smooth", "smooth-mild", "smooth-bonus", "read16", "read32")
 
 
 def prepare(rows, inputs, out):
@@ -35,7 +36,7 @@ def prepare(rows, inputs, out):
         np.savez(out / path, tokens=ids, pos=pos)
 
 
-def simulate(x, head, bs, slots, mixes=MIXES, bonus=BONUS):
+def simulate(x, head, bs, slots, mixes=MIXES, bonus=BONUS, *, forecast=False):
     from sglang.kernels.ops.attention.fast_topk import fast_topk
     from sglang.srt.layers.attention.qsa.mqa import qsa_mqa_prefill_relative
 
@@ -52,16 +53,29 @@ def simulate(x, head, bs, slots, mixes=MIXES, bonus=BONUS):
     lengths = (x["pos"][512:] // 4).int()
     pred = query(head(x["h"][511:]), {"gain": x["gain"], "rope": x["rope"][511:]}).to(FP8).float()
     prev = x["q"][511:-1].view(FP8).float()
+    if forecast:
+        mixes = [("blend", .5), ("smooth", .5)]
     scores = []
     for method, a in mixes:
-        q = pred[1:] + a * (prev - (pred[1:] if method == "blend" else pred[:-1]))
-        score = qsa_mqa_prefill_relative(q.to(FP8), x["keys"].view(FP8)[:, None],
+        q = (pred[1:] + a * (prev - (pred[:-1] if method == "error" else pred[1:]))).to(FP8)
+        if method == "smooth":
+            for t in range(1, len(q)):
+                q[t].copy_(torch.lerp(q[t].float(), q[t - 1].float(), .5))
+        score = qsa_mqa_prefill_relative(q, x["keys"].view(FP8)[:, None],
                                          torch.zeros_like(lengths), lengths, n)[:, :n].contiguous()
         scores.append(score.masked_fill_(at[None] >= lengths[:, None], 0.))
     scores = torch.stack(scores)
     # Share logits across the bonus sweep. The lag control starts from the last prefill IDs.
-    variants = list(range(len(mixes))) + [0] * len(bonus) + [mixes.index(("blend", 1.))]
-    scales = torch.tensor([.15] * len(mixes) + list(bonus) + [.15], device="cuda")
+    if forecast:
+        variants = [0, 0, 0, 1, 1, 1, 0, 0]
+        scales = [0., .075, .15] * 2 + [0., 0.]
+        ids512 = fast_topk(scores[0], lengths, topk=512, row_starts=None).long()
+        top_scores = scores[0].gather(1, ids512)
+        ranks = torch.tensor([[15], [31]], device="cuda")
+    else:
+        variants = list(range(len(mixes))) + [0] * len(bonus) + [mixes.index(("blend", 1.))]
+        scales = [.15] * len(mixes) + list(bonus) + [.15]
+    scales = torch.tensor(scales, device="cuda")
     which = torch.tensor(variants, device="cuda")
     delta = (scores.sum(2) / lengths[None]).clamp_min(.1)[which] * scales[:, None]
     native = ids[512:]
@@ -76,8 +90,14 @@ def simulate(x, head, bs, slots, mixes=MIXES, bonus=BONUS):
         present.zero_().scatter_(1, cache, True)
         present[:, n] = False
         logits = scores[which, t] + delta[:, t, None] * present[:, :n]
+        if forecast:
+            # Protect the highest-scoring new proposals. Keep all ties at the cutoff.
+            hot = present[-2:]
+            cold = top_scores[t].expand(2, -1).masked_fill(hot.gather(1, ids512[t].expand(2, -1)), -torch.inf)
+            cutoff = cold.topk(32).values.gather(1, ranks)
+            logits[-2:].masked_fill_((scores[0, t] < cutoff) & ~hot[:, :n], -torch.inf)
         chosen = fast_topk(logits, lens[t], topk=512, row_starts=None).long()
-        if t == 0:
+        if t == 0 and not forecast:
             chosen[-1].copy_(ids[511])
         direct = (chosen[:, :, None] == native[t][None, None]).any(1)
         misses = (~present.gather(1, chosen)).sum(1)
@@ -94,7 +114,12 @@ def simulate(x, head, bs, slots, mixes=MIXES, bonus=BONUS):
         p = mass[t] / mass[t].sum().clamp_min(1e-8)
         results.append(torch.stack([misses, (hits * p).sum(1), hits[:, core[t]].float().mean(1),
                                     (direct * p).sum(1)]))
-    return torch.stack(results)[11:].mean(0).T.tolist()
+    timed = torch.stack(results)[11:]
+    if forecast:
+        mean_misses, history, core32, _ = timed.mean(0)
+        peaks = timed[:, 0].amax(0)
+        return torch.stack([mean_misses, history, core32, peaks], dim=1).tolist()
+    return timed.mean(0).T.tolist()
 
 
 @torch.inference_mode()
@@ -102,6 +127,8 @@ def run(args):
     rows = list(map(json.loads, ROWS.read_text().splitlines()))
     if any(r["split"] != "dev" for r in rows):
         raise ValueError("Expected only validation examples")
+    if args.forecast and args.inputs:
+        raise ValueError("--forecast needs --capture")
     if args.inputs:
         return prepare(rows, args.inputs, args.out)
     heads = load_heads(str(ROWS.parents[3] / "cache/qwen4-l3.safetensors"), range(3, 40, 4))
@@ -112,6 +139,12 @@ def run(args):
             name = row["name"]
             for lid, head in heads.items():
                 x = load_file(args.capture / name / f"{lid}.safetensors", device="cuda")
+                if args.forecast:
+                    values = simulate(x, head, bs, slots, forecast=True)
+                    for policy, (miss, mass, core, peak) in zip(POLICIES, values, strict=True):
+                        print(json.dumps(dict(name=name, layer=lid, bs=bs, policy=policy, miss=miss,
+                                              mass=mass, core=core, peak=peak), allow_nan=False), file=f)
+                    continue
                 for (mode, alpha, bonus), values in zip(labels, simulate(x, head, bs, slots), strict=True):
                     miss, hist, core, pred = values
                     data = dict(name=name, bs=bs, layer=lid, mode=mode, bonus=bonus, miss=miss, hist=hist, core=core)
@@ -126,4 +159,5 @@ if __name__ == "__main__":
     source.add_argument("--inputs", type=Path)
     source.add_argument("--capture", type=Path)
     p.add_argument("--out", type=Path, required=True)
+    p.add_argument("--forecast", action="store_true", help="Replay the eight read policies using the frozen L−3 heads")
     run(p.parse_args())

@@ -1,0 +1,87 @@
+--- a/scripts/ssd_embedding.py
++++ b/scripts/ssd_embedding.py
+@@ -22,7 +22,7 @@
+         or shape[0] % ROWS_PER_PAGE
+     ):
+         raise ValueError(f"Expected complete 4 KiB pages of FP8 embedding rows, got {shape} {dtype}")
+-    return torch.empty(tuple(shape), dtype=dtype, device="meta")
++    return torch.empty(tuple(shape), dtype=dtype, device="cpu", pin_memory=True)
+
+
+ def shards(root, rows):
+@@ -61,7 +61,7 @@
+     emb = layer.ple_embedding.ngram_embedding
+     if (
+         emb.tp_size != 1
+-        or not emb.weight.is_meta
++        or not emb.weight.is_pinned()
+         or ctrl.index_stream is None
+         or layer._prefetch_stream is None
+     ):
+@@ -82,6 +82,9 @@
+     if done != rows:
+         raise ValueError("Incomplete N-gram table")
+     print("SSD_EMBEDDING", rows, rows * WIDTH, round(time.perf_counter() - started, 3), flush=True)
++
++    original = emb.gather
++    ctrl.compared = torch.zeros(2, dtype=torch.long, device="cuda")
+
+     def gather(input_ids, out=None):
+         ids = input_ids.contiguous().long()
+@@ -110,6 +113,9 @@
+             raise RuntimeError(f"N-gram read failed: {rc}")
+         if restore is not None:
+             torch.index_select(rows, 0, restore, out=out.view(-1, WIDTH))
++        expected = original(input_ids)
++        ctrl.compared[0].add_(input_ids.numel())
++        ctrl.compared[1].add_((out.view(torch.int16) != expected.view(torch.int16)).any(-1).sum())
+         # PLE prefetch runs before layer 0. Its requests share the queue with the first QSA plan.
+         ctrl.index_stream.wait_stream(stream)
+         return out
+--- a/benchmarks/memory.py
++++ b/benchmarks/memory.py
+@@ -1,33 +1,25 @@
+-"""Measure the N-gram table and process memory outside the matrix timer."""
+-
+-import json
+-import os
+-from pathlib import Path
++"""Test only. Compare every gathered N-gram value in one model run."""
+
+ import torch
+
+ import bench_fullcard_sglang as bench
+
+
+-def snapshot(ctrl):
+-    weight = ctrl.layers[1].ple.ple_embedding.ngram_embedding.weight
+-    if not (weight.is_meta or weight.is_pinned()):
+-        raise ValueError("Unexpected N-gram allocation")
+-    fields = {line.split(":")[0]: int(line.split()[1]) * 1024
+-              for line in Path("/proc/self/status").read_text().splitlines()
+-              if line.startswith(("VmRSS:", "VmHWM:"))}
+-    return dict(table_bytes=weight.nbytes, on_ssd=weight.is_meta,
+-                pinned_active=torch.cuda.memory.host_memory_stats()["active_bytes.current"], **fields)
+-
+-
+ if __name__ == "__main__":
+     sweep = bench.merge_and_decode_sweep
+
+     def measured(runner, ctrl, *args, **kwargs):
+-        before = snapshot(ctrl)
++        torch.cuda.synchronize()
++        before = ctrl.compared.tolist()
+         cells = sweep(runner, ctrl, *args, **kwargs)
+-        with Path(os.environ["MFLASHKV_OUT_JSON"]).with_suffix(".memory.jsonl").open("a") as f:
+-            print(json.dumps(dict(before=before, after=snapshot(ctrl))), file=f)
++        torch.cuda.synchronize()
++        after = ctrl.compared.tolist()
++        counts = [a - b for a, b in zip(after, before, strict=True)]
++        assert len(cells) == 1
++        cell, = cells
++        expected = (cell["seq_len"] + 255) * cell["bs"] * 16
++        print("MATCH", cell["seq_len"], counts[0], counts[1], "expected", expected, flush=True)
++        assert counts == [expected, 0], counts
+         return cells
+
+     bench.merge_and_decode_sweep = measured

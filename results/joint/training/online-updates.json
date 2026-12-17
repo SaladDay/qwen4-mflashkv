@@ -1,0 +1,38 @@
+{
+  "initial": {
+    "run": "online",
+    "step": 0,
+    "mode": "residual",
+    "sha256": "85078a319c7c248f3ecb5a3f841649832dc8254824edde0fd4c779f2f2f97eef",
+    "bytes": 68160040,
+    "changed": 0,
+    "changed_mixer": 0,
+    "changed_query": 0,
+    "new_tensors": 0,
+    "changed_key_rows": 0
+  },
+  "online192": {
+    "run": "online",
+    "step": 192,
+    "mode": "residual",
+    "sha256": "e2b66a38281c8799f301823483043ec58da9bed807a8117ba00c8daa67f4e784",
+    "bytes": 68160040,
+    "changed": 13687350,
+    "changed_mixer": 5434555,
+    "changed_query": 8252795,
+    "new_tensors": 0,
+    "changed_key_rows": 0
+  },
+  "online": {
+    "run": "online",
+    "step": 384,
+    "mode": "residual",
+    "sha256": "9283e4a35639cf482c9dc0fd64e6080eb693a5040fbabb6ab56865b183ce71b5",
+    "bytes": 68160040,
+    "changed": 14811278,
+    "changed_mixer": 6259354,
+    "changed_query": 8551924,
+    "new_tensors": 0,
+    "changed_key_rows": 0
+  }
+}

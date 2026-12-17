@@ -1,6 +1,6 @@
 # Reproduce the RTX 5090 runtime
 
-The runner replays **fixed text batches** in SGLang. Each request keeps its row from prefill to the final token. Continuous batching, request migration, tensor parallelism and multimodal inference are outside this release.
+Use the pinned Qwen4 NVFP4 base and the [65 MiB Distill update](#install-the-jointly-trained-model). The [benchmark runner](../benchmarks/JOINT.md) replays fixed text batches. A [local worker](SERVE.md) accepts new requests at batch boundaries. Both run on one GPU. The [Native control](../benchmarks/JOINT.md#run-native-on-the-original-weights) uses the same runtime with the original weights.
 
 | Component | Measured configuration |
 |---|---|
@@ -16,7 +16,7 @@ The runner replays **fixed text batches** in SGLang. Each request keeps its row 
 Run commands from this repository's root with Bash, Docker and the NVIDIA Container Toolkit. Use the [original NVFP4 files](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4/tree/b5e5f103d0413640b83981af5b9cb932fd0e6d53). Keep the working directory outside the checkout. The wrapper runs the image offline and mounts the model and repository read-only. The model includes Python tokenizer code. Check its origin and hashes before loading.
 
 ```bash
-unset SHARED_PARTITION LOCAL_LIB
+unset SHARED_PARTITION LOCAL_LIB ADAPTER
 export GPU=0
 export MODEL=/path/to/Qwen4-35B-A3B-NVFP4
 export WORK=/path/to/new-private-directory
@@ -25,6 +25,7 @@ docker pull lmsysorg/sglang:v1.0.0-cu130
 docker image inspect --format '{{.Id}}' lmsysorg/sglang:v1.0.0-cu130
 (cd "$MODEL" && sha256sum -c -) < runtime/model.sha256
 echo "d0b450a6bb4b3e7557096e116890d03ab1c2739982ccac35cfe685df1535b384  cache/qwen4-l3.safetensors" | sha256sum -c
+echo "6f63e29d2e24d4bb748136c7674bb8ac8cf1e17f4982fee1a55962881d7433d6  cache/qwen4-early.safetensors" | sha256sum -c
 GPU=cpu bash runtime/run.sh python3 -B scripts/linear_fp8.py /model /work/linear.safetensors
 ```
 
@@ -33,6 +34,80 @@ The export is a one-time CPU operation. The loader verifies each source BF16 mat
 [prepare.py](prepare.py) makes three small SGLang source overrides and the Qwen4Exp config alias in a temporary directory. Two launch bounds leave one SM available for the GPU storage path. The same overrides apply to GPU-only baselines. [exp/](exp/) supplies the paged sparse QSA kernel from [FlashInfer](https://github.com/flashinfer-ai/flashinfer/commit/4dccc37c68803818aa5b4bc2a765532fbe58d5a7) for the image's FlashInfer 0.7.4. See [NOTICE](NOTICE) for provenance.
 
 Run the [GPU-only check](../benchmarks/README.md#first-run) before configuring a target. [Predictor training](../training/README.md) also works without any raw device access.
+
+## Install the jointly trained model
+
+**Distill** replaces the attention input mixers and index queries in Qwen4’s ten sparse attention layers. Each file contains all changes relative to the pinned base. Apply just one. [Training and generation checks](../results/joint/ONLINE.md)
+
+```bash
+curl --fail --location --output "$WORK/distill.safetensors" \
+  https://github.com/SaladDay/qwen4-mflashkv/releases/download/v0.2.0/qwen4-distill.safetensors
+echo "f909474bc55082389e52db4900c78ee3526ac092cfcda32a333666e0e2b5957f  $WORK/distill.safetensors" | sha256sum -c
+```
+
+Keep `MODEL` pointed at the pinned base. Unset `ADAPTER` and pass `--mode offload_m3_v2 --adaptation /work/distill.safetensors` to the [benchmark](../benchmarks/JOINT.md). Use `--residency-bonus .15` for the matrix or `--bonus .15` for generation and quality. The bonus applies only to early reads. You can also [export a standalone directory](#write-a-complete-checkpoint).
+
+For **Native**, use the same settings and base with `ADAPTER=native:residual` and omit `--adaptation`. This control uses the original index weights at both L−3 and L. Set the bonus to zero for the no-bonus control.
+
+### Earlier Aligned checkpoint
+
+One of eight Aligned answers in the 4,096-token NVMe check entered a loop after 2,181 tokens. The earlier Shared checkpoint repeated long passages more often, even with the bonus removed. Its published throughput figures do not describe Aligned. [Read the generation checks](../results/joint/READS.md#did-the-model-finish-the-briefings) before choosing a model.
+
+The Aligned file contains **all 330 modified Qwen4 tensors**, stored as full BF16 values. It replaces the residual mixers in attention and MoE at all 40 layers and updates the query rows of ten existing index projections. All other tensors come from the pinned NVFP4 base.
+
+```bash
+curl --fail --location --output "$WORK/joint.safetensors" \
+  https://github.com/SaladDay/qwen4-mflashkv/releases/download/v0.2.0/qwen4-mflashkv.safetensors
+echo "da7ed1bea5f2d908a36fcece304072fd5d2ef949629e3127948745a8dfdb06d0  $WORK/joint.safetensors" | sha256sum -c
+```
+
+### Available checkpoints
+
+The [asset manifest](../results/joint/models.json) lists the checkpoint hashes, trained parameter counts and model variants. Apply one file to the exact base. Each includes every change since the base, including any earlier fine-tuning.
+
+| File | Use | Additional parameters |
+| --- | --- | ---: |
+| [qwen4-distill.safetensors](https://github.com/SaladDay/qwen4-mflashkv/releases/download/v0.2.0/qwen4-distill.safetensors) | Distill · teacher KL on generated answers | 0 |
+| [qwen4-replay.safetensors](https://github.com/SaladDay/qwen4-mflashkv/releases/download/v0.2.0/qwen4-replay.safetensors) | Replay · teacher KL and next-token loss on generated answers | 0 |
+| [qwen4-response.safetensors](https://github.com/SaladDay/qwen4-mflashkv/releases/download/v0.2.0/qwen4-response.safetensors) | Response · answer training from the original model | 0 |
+| [qwen4-recovery.safetensors](https://github.com/SaladDay/qwen4-mflashkv/releases/download/v0.2.0/qwen4-recovery.safetensors) | Recovery · answer training after Online | 0 |
+| [qwen4-online.safetensors](https://github.com/SaladDay/qwen4-mflashkv/releases/download/v0.2.0/qwen4-online.safetensors) | Online · attention inputs and index queries trained on live rollouts | 0 |
+| [qwen4-mflashkv.safetensors](https://github.com/SaladDay/qwen4-mflashkv/releases/download/v0.2.0/qwen4-mflashkv.safetensors) | Aligned · shared index with relative scores and isolated gradients | 0 |
+| [qwen4-long-training.safetensors](https://github.com/SaladDay/qwen4-mflashkv/releases/download/v0.2.0/qwen4-long-training.safetensors) | Shared · longer training with a cold-page loss | 0 |
+| [qwen4-independent.safetensors](https://github.com/SaladDay/qwen4-mflashkv/releases/download/v0.2.0/qwen4-independent.safetensors) | Independent · separate heads, joint gradients | 23,592,960 |
+| [qwen4-relative.safetensors](https://github.com/SaladDay/qwen4-mflashkv/releases/download/v0.2.0/qwen4-relative.safetensors) | Relative · separate heads, isolated gradients | 23,592,960 |
+| [qwen4-first-pass.safetensors](https://github.com/SaladDay/qwen4-mflashkv/releases/download/v0.2.0/qwen4-first-pass.safetensors) | Shared · first pass only | 0 |
+| [qwen4-moe-input.safetensors](https://github.com/SaladDay/qwen4-mflashkv/releases/download/v0.2.0/qwen4-moe-input.safetensors) | Shared · L−3 MoE input | 0 |
+
+The earlier **Aligned** command saves `joint.safetensors`. Set `--residency-bonus 0` for the matrix runner or `--bonus 0` for the service and quality tests. The [generation checks](../results/joint/READS.md) compare the two settings at 1M.
+
+For **Aligned** use `--mode offload_m3_v2 --adaptation /work/joint.safetensors` in the [joint benchmark](../benchmarks/JOINT.md). For **Distill** use `/work/distill.safetensors` and a bonus of 0.15. The same checkpoint in `--mode hbm` loads the trained Qwen4 weights and keeps the original sparse selector. Omitting `--adaptation` in HBM mode evaluates the weights in `MODEL`. For the original baseline, use the unmodified base directory. With SSD and L−3, omitting it while `ADAPTER` is unset loads the bundled separate predictor heads.
+
+### Write a complete checkpoint
+
+Keep the exported `mflashkv/NOTICE` with the model. It identifies the joint update for benchmark logging when no update file is passed. A separately supplied L−3 selector is recorded by name or file digest. Verify the model contents separately. The ID in a notice is a provenance label.
+
+The seven standalone PPL records under [export](../results/joint/export/) originally logged a null `adaptation_sha256` because no update file was passed. We filled that field from the corresponding export manifests. All measured values are unchanged.
+
+To obtain a standalone **Distill** directory, run the converter against the **original** base files, outside the SGLang config override. Allow 46 GiB of free space. The output path must be new. The script verifies each base shard and all tokenizer files against [model.sha256](model.sha256) before writing.
+
+```bash
+docker run --rm --network none --read-only --user "$(id -u):$(id -g)" \
+  -v "$PWD:/bench:ro" -v "$MODEL:/base:ro" -v "$WORK:/work" \
+  --entrypoint python3 lmsysorg/sglang:v1.0.0-cu130 \
+  -B /bench/scripts/materialize_qwen4.py /base /work/distill.safetensors /work/Qwen4-MFlashKV
+```
+
+The new directory has all 11 shards, the original tensor names and shapes, the tokenizer, the base license and a modification notice. It works without the update file at runtime. Keep a durable copy of the resulting directory. [Tensor and inference checks](../results/joint/ONLINE.md#standalone-model-check)
+
+```bash
+export MODEL="$WORK/Qwen4-MFlashKV"
+export ADAPTER="native:residual"
+```
+
+Omit `--adaptation` when using this directory. The selector above tells the runtime which earlier activation to pass through Qwen4's existing query weights. Keep the same FP8 export as in the base run. The 71 projections were frozen. For the MoE input ablation use `ADAPTER=native:moe`. For GPU-only inference the exported model uses Qwen4's ordinary index without an extra prediction pass. Scheduling GPU-issued NVMe reads requires the supplied runtime.
+
+To return to the original comparison, point `MODEL` at the base model and unset `ADAPTER`. For the independent-head controls, download the corresponding [release file](https://github.com/SaladDay/qwen4-mflashkv/releases/tag/v0.2.0) and set `--adaptation` to its in-container path. Their materialized directories contain an additional `mflashkv/heads.safetensors` file. Set `ADAPTER=/model/mflashkv/heads.safetensors` in that case.
 
 ## Build the Local backend
 
@@ -50,6 +125,7 @@ CUDA_VISIBLE_DEVICES="$GPU" ./build/test_selected
 make local
 make local LOCAL_PAGES=2228224
 make local LOCAL_PAGES=3276800
+make local LOCAL_PAGES=4194304
 ```
 
 Each complete four-token page occupies 4 KiB **per QSA layer**. The build reserves the same number of page addresses for each of ten layers. `--hbm-slots` sets a separate, much smaller GPU pool across all ten layers. A batch also needs per-request address space for output and allocator padding.
@@ -59,6 +135,7 @@ Each complete four-token page occupies 4 KiB **per QSA layer**. The build reserv
 | 393,216 (default) | `_local.so` | 15 GiB | 8 × 32K |
 | 2,228,224 | `_local_2228224.so` | 85 GiB | 32 × 256K or 8 × 1M |
 | 3,276,800 | `_local_3276800.so` | 125 GiB | 48 × 256K |
+| 4,194,304 | `_local_4194304.so` | 160 GiB | 56 × 256K |
 
 Optional `--ssd-ngram` puts the 160,003,584 × 128 FP8 table after the entire KV address space. Allow another **20,480,458,752 bytes** (19.07 GiB). Each 4 KiB read contains 32 rows. The default keeps this table in host memory. Its placement is independent of KV paging.
 
@@ -88,15 +165,24 @@ do
 done
 ```
 
-For the optional [capacity test](../scripts/test_local_capacity.py), use the 85 or 125 GiB build. The [N-gram test](../scripts/test_ssd_embedding.py) needs the table space in addition to KV. Both intentionally reject one out-of-range operation at the end. Use a fresh `RESULT` filename for each test. The [benchmark guide](../benchmarks/README.md) lists the workload commands.
+To test the asynchronous prefill path on the active scratch target, run the following with the 15 GiB build. It writes two disjoint requests, checks shuffled reads and a wrapped GPU window, and verifies rejection of an invalid page.
 
-For a placement comparison, run the SSD check in the [benchmark guide](../benchmarks/README.md#first-run) twice with `benchmarks/memory.py` in place of `scripts/bench_fullcard_sglang.py`. Add `--ssd-ngram` only to the second command. Each result has a companion `.memory.jsonl` with active pinned bytes and process RSS before and after the sweep. These measurements are outside the decode timer.
+```bash
+RESULT=streaming.json bash runtime/run.sh python3 -B scripts/test_streaming_prefill.py
+```
+
+For the optional [capacity test](../scripts/test_local_capacity.py), use the 85, 125 or 160 GiB build. The [N-gram test](../scripts/test_ssd_embedding.py) needs the table space in addition to KV. Both intentionally reject one out-of-range operation at the end. Use a fresh `RESULT` filename for each test. The [benchmark guide](../benchmarks/README.md) lists the workload commands.
+
+For an n-gram placement comparison with the L−3 head, run the SSD check in the [benchmark guide](../benchmarks/README.md#first-run) twice with `benchmarks/memory.py` in place of `scripts/bench_fullcard_sglang.py`. Add `--ssd-ngram` only to the second command. Each result has a companion `.memory.jsonl` with active pinned bytes and process RSS before and after the sweep. These measurements are outside the decode timer.
+
+> [!WARNING]
+> Check host memory on each NUMA node allowed by the client. Keep other large jobs off those nodes. In one test the kernel killed a client when a node ran out of memory even though the machine still had free RAM. A lost queue can leave DMA outstanding. If the target reports `state=3` (faulted), stop using the controller. Do not force an unload, rebind or reset. The [Shared driver requires a host reboot](https://github.com/MiniMax-AI/MFlashKV/blob/752f8fef93dd637f163ed78709604aada715d284/target/README.md#shared-mode) before reuse.
 
 After all clients have closed their links, verify that the queue is idle and stop the target. Keep other polling clients off the controller until STOP completes.
 
 ```bash
-sudo "$MFLASHKV_ROOT/target/target_ctl" query 0 1
-sudo "$MFLASHKV_ROOT/target/target_ctl" stop 0
-sudo rmmod mflashkv_target
-unset SHARED_PARTITION LOCAL_LIB
+sudo "$MFLASHKV_ROOT/target/target_ctl" query 0 1 | grep -F "qid=1 state=0 depth=1024" &&
+  sudo "$MFLASHKV_ROOT/target/target_ctl" stop 0 &&
+  sudo rmmod mflashkv_target &&
+  unset SHARED_PARTITION LOCAL_LIB
 ```

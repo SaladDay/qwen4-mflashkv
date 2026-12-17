@@ -1,4 +1,4 @@
-"""Load and verify fixed, distinct prompts and their 256 generated tokens."""
+"""Build a user turn and verify fixed, distinct prompts for performance tests."""
 
 import hashlib
 import json
@@ -9,6 +9,20 @@ import numpy as np
 
 def sha(data):
     return hashlib.sha256(data).hexdigest()
+
+
+def chat_frame(tok, before, after=""):
+    mark = "___BODY___"
+    chat = tok.apply_chat_template(
+        [{"role": "user", "content": before + mark + after}],
+        tokenize=True,
+        add_generation_prompt=True,
+        reasoning_effort="off",
+        return_dict=False,
+    )
+    ids = tok.encode(mark, add_special_tokens=False, allow_special_tokens=False)
+    pos = next(i for i in range(len(chat)) if chat[i : i + len(ids)] == ids)
+    return chat[:pos], chat[pos + len(ids) :]
 
 
 def load_batch(root, count, ctx):

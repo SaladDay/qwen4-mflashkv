@@ -1,0 +1,99 @@
+{
+  "rows": [
+    {
+      "batch": 4,
+      "context": 16384,
+      "interval": "cold_stats",
+      "compared": 655400,
+      "resident": 655400,
+      "score_diff": 0,
+      "rows": 160,
+      "set_changes": 0,
+      "control_changes": 0,
+      "bad_selection": 0,
+      "duplicates": 0,
+      "order_changes": 75873
+    },
+    {
+      "batch": 4,
+      "context": 16384,
+      "interval": "stats",
+      "compared": 40462960,
+      "resident": 40462960,
+      "score_diff": 0,
+      "rows": 9800,
+      "set_changes": 3,
+      "control_changes": 1,
+      "bad_selection": 0,
+      "duplicates": 0,
+      "order_changes": 4494550
+    },
+    {
+      "batch": 32,
+      "context": 16384,
+      "interval": "cold_stats",
+      "compared": 5243200,
+      "resident": 786400,
+      "score_diff": 0,
+      "rows": 1280,
+      "set_changes": 0,
+      "control_changes": 0,
+      "bad_selection": 0,
+      "duplicates": 0,
+      "order_changes": 591140
+    },
+    {
+      "batch": 32,
+      "context": 16384,
+      "interval": "stats",
+      "compared": 323703680,
+      "resident": 48167000,
+      "score_diff": 0,
+      "rows": 78400,
+      "set_changes": 2,
+      "control_changes": 0,
+      "bad_selection": 0,
+      "duplicates": 0,
+      "order_changes": 34951750
+    },
+    {
+      "batch": 8,
+      "context": 65536,
+      "interval": "cold_stats",
+      "compared": 5242960,
+      "resident": 786299,
+      "score_diff": 0,
+      "rows": 320,
+      "set_changes": 0,
+      "control_changes": 0,
+      "bad_selection": 0,
+      "duplicates": 0,
+      "order_changes": 159123
+    },
+    {
+      "batch": 8,
+      "context": 65536,
+      "interval": "stats",
+      "compared": 321770720,
+      "resident": 48167000,
+      "score_diff": 0,
+      "rows": 19600,
+      "set_changes": 0,
+      "control_changes": 1,
+      "bad_selection": 0,
+      "duplicates": 0,
+      "order_changes": 9689746
+    }
+  ],
+  "total": {
+    "compared": 697078920,
+    "resident": 139025059,
+    "score_diff": 0,
+    "rows": 109560,
+    "set_changes": 5,
+    "control_changes": 2,
+    "bad_selection": 0,
+    "duplicates": 0,
+    "order_changes": 49962182
+  }
+}

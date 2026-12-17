@@ -1,0 +1,17 @@
+{
+  "model": "align",
+  "sha256": "da7ed1bea5f2d908a36fcece304072fd5d2ef949629e3127948745a8dfdb06d0",
+  "mode": "offload_m3_v2",
+  "materialized": true,
+  "responses": 101,
+  "unique_inputs": 90,
+  "batches": 42,
+  "max_tokens": 65519,
+  "checked": 90,
+  "correct": 90,
+  "disconnected": 1,
+  "pages_read": 15771,
+  "seconds": 63.58257852800307,
+  "ssd_ngram": false,
+  "bonus": 0.0
+}

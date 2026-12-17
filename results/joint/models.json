@@ -1,0 +1,169 @@
+{
+  "tag": "v0.2.0",
+  "base": "RadixArk/Qwen4-35B-A3B-NVFP4",
+  "revision": "b5e5f103d0413640b83981af5b9cb932fd0e6d53",
+  "native": {
+    "mode": "offload_m3_v2",
+    "adapter": "native:residual",
+    "checkpoint": null,
+    "lead": 3,
+    "tested_residency_bonuses": [
+      0.0,
+      0.15
+    ]
+  },
+  "earlier_study": {
+    "checkpoint": "align",
+    "residency_bonus": 0.0
+  },
+  "checkpoints": {
+    "align": {
+      "file": "qwen4-mflashkv.safetensors",
+      "sha256": "da7ed1bea5f2d908a36fcece304072fd5d2ef949629e3127948745a8dfdb06d0",
+      "bytes": 703899176,
+      "tensors": 330,
+      "trained_parameters": 349306880,
+      "added_parameters": 0,
+      "training": "aligned",
+      "step": 896,
+      "shared": "residual",
+      "lead": "3"
+    },
+    "widen": {
+      "file": "qwen4-long-training.safetensors",
+      "sha256": "c7a0042649eda57ab1350b3e96bc34b1bc60d49f55ff4c9de83c4a8dc250df16",
+      "bytes": 703899176,
+      "tensors": 330,
+      "trained_parameters": 349306880,
+      "added_parameters": 0,
+      "training": "refreshed",
+      "step": 1792,
+      "shared": "residual",
+      "lead": "3"
+    },
+    "full": {
+      "file": "qwen4-independent.safetensors",
+      "sha256": "7b9117491c035b7114374107907c6cd713c58fa779fdc9924996bceaa2c6162d",
+      "bytes": 724871352,
+      "tensors": 340,
+      "trained_parameters": 362414080,
+      "added_parameters": 23592960,
+      "training": "expanded",
+      "step": 896,
+      "lead": "3"
+    },
+    "rel": {
+      "file": "qwen4-relative.safetensors",
+      "sha256": "75b8311644df1ddeea4b83c7a16bdba16c0fdea517e77341dd8be97c8e0ea332",
+      "bytes": 724871352,
+      "tensors": 340,
+      "trained_parameters": 362414080,
+      "added_parameters": 23592960,
+      "training": "relative",
+      "step": 896,
+      "lead": "3"
+    },
+    "residual": {
+      "file": "qwen4-first-pass.safetensors",
+      "sha256": "2ad852a07eab47af1819feb8d896db0ede84109d2646dc646a5e73ae2d2c8202",
+      "bytes": 703899176,
+      "tensors": 330,
+      "trained_parameters": 349306880,
+      "added_parameters": 0,
+      "training": "residual",
+      "step": 896,
+      "shared": "residual",
+      "lead": "3"
+    },
+    "moe": {
+      "file": "qwen4-moe-input.safetensors",
+      "sha256": "7014c09390ef1df65167239f4a9fd4be2936270e3029b9cfa7887f8a02292693",
+      "bytes": 703899168,
+      "tensors": 330,
+      "trained_parameters": 349306880,
+      "added_parameters": 0,
+      "training": "moe",
+      "step": 896,
+      "lead": "3",
+      "shared": "moe"
+    },
+    "online": {
+      "file": "qwen4-online.safetensors",
+      "sha256": "9283e4a35639cf482c9dc0fd64e6080eb693a5040fbabb6ab56865b183ce71b5",
+      "bytes": 68160040,
+      "tensors": 20,
+      "trained_parameters": 31457280,
+      "added_parameters": 0,
+      "training": "online",
+      "step": 384,
+      "shared": "residual",
+      "lead": "3",
+      "scope": "qsa",
+      "residency_bonus": 0.15
+    },
+    "response": {
+      "file": "qwen4-response.safetensors",
+      "sha256": "21c9449a091c337fdad5241243d09344016000b54af41f6819a2a9116212b6f1",
+      "bytes": 68160040,
+      "tensors": 20,
+      "trained_parameters": 31457280,
+      "added_parameters": 0,
+      "training": "response",
+      "step": 448,
+      "shared": "residual",
+      "lead": "3",
+      "scope": "qsa",
+      "residency_bonus": 0.15,
+      "initialized_from": "base"
+    },
+    "recovery": {
+      "file": "qwen4-recovery.safetensors",
+      "sha256": "377d3080818ba22fe9745b4cebc6d3a8ad14a4512aed75cb6e78ee7a19ae55cb",
+      "bytes": 68160040,
+      "tensors": 20,
+      "trained_parameters": 31457280,
+      "added_parameters": 0,
+      "training": "recovery",
+      "step": 448,
+      "shared": "residual",
+      "lead": "3",
+      "scope": "qsa",
+      "residency_bonus": 0.15,
+      "initialized_from": "online"
+    },
+    "distill": {
+      "file": "qwen4-distill.safetensors",
+      "sha256": "f909474bc55082389e52db4900c78ee3526ac092cfcda32a333666e0e2b5957f",
+      "bytes": 68160040,
+      "tensors": 20,
+      "trained_parameters": 31457280,
+      "added_parameters": 0,
+      "training": "distill",
+      "step": 145,
+      "shared": "residual",
+      "lead": "3",
+      "scope": "qsa",
+      "residency_bonus": 0.15,
+      "initialized_from": "base"
+    },
+    "replay": {
+      "file": "qwen4-replay.safetensors",
+      "sha256": "e02898146978a446d7fe81dab33fec0bd0e4f962125a92587404b5493b9564c2",
+      "bytes": 68160040,
+      "tensors": 20,
+      "trained_parameters": 31457280,
+      "added_parameters": 0,
+      "training": "replay",
+      "step": 145,
+      "shared": "residual",
+      "lead": "3",
+      "scope": "qsa",
+      "residency_bonus": 0.15,
+      "initialized_from": "base"
+    }
+  },
+  "recommended": {
+    "checkpoint": "distill",
+    "residency_bonus": 0.15
+  }
+}

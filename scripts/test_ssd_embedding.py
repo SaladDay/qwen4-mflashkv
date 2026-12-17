@@ -88,6 +88,13 @@ def main():
                 inp.copy_(ids[positions])
                 graph.replay()
                 check(out, ref[positions])
+        mixed = torch.arange(131072, dtype=torch.long) * 547 % 17331
+        inp = ids[mixed].reshape(-1, 16).cuda()
+        out = torch.empty((8192, 16, 128), device="cuda", dtype=torch.bfloat16)
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            emb.gather(inp, out=out)
+        check(out.flatten(0, 1), ref[mixed])
         # Upload is sealed. An attempt to append even one page must fail before it reaches the link.
         if lib.mflash_cg_write_ngram(eng, ref.data_ptr(), 1) >= 0:
             raise AssertionError("Accepted an extra N-gram page")

@@ -1,0 +1,71 @@
+{
+  "active_ms": {
+    "FP8 linear": 3.336672875,
+    "GDN": 0.30582875,
+    "Indexer": 3.91663455,
+    "KV management": 0.235301075,
+    "MoE": 2.5408786,
+    "Other": 2.293005775,
+    "Other GEMM": 2.43453075,
+    "Sparse attention": 0.22012405
+  },
+  "counters": {
+    "Concurrent": {
+      "DRAM Read Bandwidth": 62.983193277310924,
+      "DRAM Write Bandwidth": 3.634453781512605,
+      "SM Issue": 13.277310924369749,
+      "SMs Active": 71.29411764705883,
+      "Tensor Active": 10.995798319327731,
+      "samples": 238
+    },
+    "FP8 linear": {
+      "DRAM Read Bandwidth": 47.568,
+      "DRAM Write Bandwidth": 0.9648,
+      "SM Issue": 4.5768,
+      "SMs Active": 54.5824,
+      "Tensor Active": 44.8496,
+      "samples": 1250
+    },
+    "Gap": {
+      "DRAM Read Bandwidth": 0.47803706245710365,
+      "DRAM Write Bandwidth": 0.28700526195378634,
+      "SM Issue": 1.0,
+      "SMs Active": 1.0,
+      "Tensor Active": 0.0,
+      "samples": 8742
+    },
+    "Graph": {
+      "DRAM Read Bandwidth": 33.030341023069205,
+      "DRAM Write Bandwidth": 2.1868731193580744,
+      "SM Issue": 6.583531845536609,
+      "SMs Active": 41.689004513540624,
+      "Tensor Active": 9.046389167502507,
+      "samples": 31904
+    },
+    "Indexer": {
+      "DRAM Read Bandwidth": 66.21848739495799,
+      "DRAM Write Bandwidth": 2.296218487394958,
+      "SM Issue": 12.377100840336135,
+      "SMs Active": 72.3077731092437,
+      "Tensor Active": 4.101365546218488,
+      "samples": 1904
+    }
+  },
+  "exclusive_ms": {
+    "Concurrent": 4.00650745,
+    "FP8 linear": 2.1149471,
+    "GDN": 0.206351425,
+    "Indexer": 2.02818755,
+    "KV management": 0.03509875,
+    "MoE": 0.676133675,
+    "Other": 1.292683875,
+    "Other GEMM": 0.370992075,
+    "Sparse attention": 0.2026424
+  },
+  "graph_ms": 15.958484725,
+  "overlap_pct": 45.23417007776715,
+  "read_ms": 8.908629125,
+  "remaining_ms": 0.14605574999999948,
+  "trailing_ms": 4.755008425,
+  "uncovered_ms": 4.878884675
+}

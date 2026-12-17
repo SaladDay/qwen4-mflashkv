@@ -1,0 +1,11 @@
+{
+  "train": 896,
+  "dev": 24,
+  "tensors": 340,
+  "parameters": 362414080,
+  "seed": 16327,
+  "full": true,
+  "objective": "isolated",
+  "manifest": "ed04ec2a0eaaaf9972a7257c71945af8350b9f9fae7f465bf97c916d98859465",
+  "heads": "d0b450a6bb4b3e7557096e116890d03ab1c2739982ccac35cfe685df1535b384"
+}

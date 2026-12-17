@@ -6,7 +6,7 @@ from pathlib import Path
 
 import numpy as np
 import pyarrow.parquet as pq
-from prompt_batch import load_batch, sha
+from prompt_batch import chat_frame, load_batch, sha
 from transformers import AutoTokenizer
 
 TASK = (
@@ -15,20 +15,6 @@ TASK = (
     "the issues covered by different reports, and flag any recommendations. "
     "Use only the supplied material.\n\n"
 )
-
-
-def chat_frame(tok, before, after=""):
-    mark = "___BODY___"
-    chat = tok.apply_chat_template(
-        [{"role": "user", "content": before + mark + after}],
-        tokenize=True,
-        add_generation_prompt=True,
-        reasoning_effort="off",
-        return_dict=False,
-    )
-    ids = tok.encode(mark, add_special_tokens=False, allow_special_tokens=False)
-    pos = next(i for i in range(len(chat)) if chat[i : i + len(ids)] == ids)
-    return chat[:pos], chat[pos + len(ids) :]
 
 
 def tokenize(model, data, out, validation=None):

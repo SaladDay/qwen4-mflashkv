@@ -1,0 +1,23 @@
+{
+  "checkpoint_sha256": "da7ed1bea5f2d908a36fcece304072fd5d2ef949629e3127948745a8dfdb06d0",
+  "bytes": 46861194748,
+  "base_tensors": 124267,
+  "mixer_tensors": 320,
+  "heads": 0,
+  "indexers": 10,
+  "installed_numel": 351928320,
+  "frozen_key_numel": 2621440,
+  "compared_positions": 4080,
+  "identical_nll": 6,
+  "mean_abs_nll_delta": 0.13132506634208685,
+  "max_abs_nll_delta": 4.130148410797119,
+  "run": "basedevpackedalign",
+  "reference": "basedevalign",
+  "positions": 4080,
+  "ppl": 5.039920886836887,
+  "delta_pct": -0.0018105078752816345,
+  "low95": -0.7214887834216976,
+  "high95": 0.7675763086215465,
+  "per_prompt_wins": 10,
+  "read_mib_step": null
+}

@@ -1,0 +1,16 @@
+{
+  "sha256": "6f63e29d2e24d4bb748136c7674bb8ac8cf1e17f4982fee1a55962881d7433d6",
+  "bytes": 1319680,
+  "parameters": 655360,
+  "step": 140,
+  "train_examples": 140,
+  "tokens": 1146880,
+  "positions": 53760,
+  "validation_examples": 21,
+  "panel_sha256": "1d74e54556b6932908484403bd3a56c91da180b68edc1e7561471011df449056",
+  "corpus_sha256": "ed04ec2a0eaaaf9972a7257c71945af8350b9f9fae7f465bf97c916d98859465",
+  "source_index_sha256": "cd3622cfc06d2938d5437e9e5cdd6ce5f2a2c16454e6022a5f04c2da8ee126f6",
+  "fla_core_version": "0.6.1",
+  "replay_sha256": "72c97c8dd6f2c5bff1f84ec401d435ff0602bc5a8e0cebec8522dfe3745614aa",
+  "fla_core_sha256": "e8834fdee5f7886e9bc71923916d0e6c3bb2a3ff8ce4538dcc16d1f4190f2dd7"
+}

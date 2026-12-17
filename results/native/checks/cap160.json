@@ -1,0 +1,12 @@
+{
+  "pages_per_layer": 4194304,
+  "requests": 16,
+  "layers": 10,
+  "pages_written": 640,
+  "pages_checked": 960,
+  "ring_hits": 320,
+  "ring_reads": 320,
+  "warm_pages": 400,
+  "overflow_rejected": true,
+  "seed": 339
+}

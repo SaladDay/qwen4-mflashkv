@@ -11,7 +11,7 @@ def rotate(x, rope, inverse=False):
     c, s = rope[:, None, :].chunk(2, -1)
     if inverse:
         s = -s
-    a, b, tail = x.split([32, 32, 64], dim=-1)
+    a, b, tail = x.split([32, 32, x.shape[-1] - 64], dim=-1)
     return torch.cat([a*c - b*s, b*c + a*s, tail], -1)
 
 
@@ -40,13 +40,14 @@ def present(pages, proposed):
     return ordered.gather(1, loc) == pages
 
 
-def metrics(batch, proposed):
+def metrics(batch, proposed, *, local_current=True):
     """Each row is one query, irrespective of how much mass its tail receives."""
     pages = batch["pages"].int()
     mass = batch["mass"].float()
     # At L-3 the current page cannot be prefetched. It and the tail are local.
     eligible = pages < batch["pos"][:, None] // 4
-    hit = present(pages, proposed) & eligible
+    selected = present(pages, proposed)
+    hit = selected & eligible
     weights = mass * eligible
     missed = (weights * ~hit).sum(1)
     core = mass.masked_fill(~eligible, -1).topk(32, dim=1).indices
@@ -54,7 +55,8 @@ def metrics(batch, proposed):
         "recall": hit.sum(1) / eligible.sum(1),
         "core32": hit.gather(1, core).float().mean(1),
         "history_mass": 1 - missed / weights.sum(1).clamp_min(1e-8),
-        "total_mass": 1 - missed,
+        # A shifted QK index may drop a page completed on this token.
+        "total_mass": 1 - (missed if local_current else (mass * ~selected).sum(1)),
     }
 
 

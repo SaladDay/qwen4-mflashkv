@@ -1,0 +1,2 @@
+{"before": {"table_bytes": 20480458752, "on_ssd": true, "pinned_active": 1073742080, "VmHWM": 10539765760, "VmRSS": 5449228288}, "after": {"table_bytes": 20480458752, "on_ssd": true, "pinned_active": 1073742104, "VmHWM": 10539765760, "VmRSS": 5658587136}}
+{"before": {"table_bytes": 20480458752, "on_ssd": true, "pinned_active": 1073742104, "VmHWM": 10539765760, "VmRSS": 5710856192}, "after": {"table_bytes": 20480458752, "on_ssd": true, "pinned_active": 1073742104, "VmHWM": 10539765760, "VmRSS": 5730983936}}

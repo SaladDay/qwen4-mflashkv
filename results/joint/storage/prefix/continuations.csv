@@ -1,0 +1,7 @@
+run,cut,model,review,form,tokens,eos,common_with_failure,motif_copies,initial_copies,period,cycle_at,joint_period,joint_at,longest_repeat,repeated,spans,output_sha256
+cutbase1800,1800,"Original, on demand",3dacf1ebba34,partial draft,2296,0,78,0,0,0,,0,,18,65,2289,e0498925cff1a24716328bf8b7c74932e0b2578ec7365a49a0683b0b9b8a4cb1
+cutall1800,1800,"Aligned, on demand",595b21154d78,partial draft,2296,0,78,0,0,0,,0,,11,10,2289,d75964834f83d222977afdba8a43e8e90da00c068015dd79f7444ee59830b313
+cutl31800,1800,"Aligned, L−3",9305c2161068,partial draft,2296,0,78,0,0,0,,0,,19,41,2289,78cf3d54192d00e9f2030af86a3592eb1af583d2cc176333c8756b97a60f43a0
+cutbase2200,2200,"Original, on demand",747a942bb70e,degenerate list,1896,0,21,1,1,0,,0,,36,609,1889,8e67589271a884cef74c20f9ea356cd5cafc4e44c147e86357ddc0357a4b68ea
+cutall2200,2200,"Aligned, on demand",f95bf6b1ba21,repetition,1896,0,1896,99,99,19,2200,19,2181,1877,1870,1889,2067e29e6bca1adbf99977f31020726f81d476a7c1f7ab84391e7e058da9b545
+cutl32200,2200,"Aligned, L−3",f95bf6b1ba21,repetition,1896,0,1896,99,99,19,2200,19,2181,1877,1870,1889,2067e29e6bca1adbf99977f31020726f81d476a7c1f7ab84391e7e058da9b545

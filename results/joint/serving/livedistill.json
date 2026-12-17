@@ -1,0 +1,17 @@
+{
+  "model": "distill",
+  "sha256": "f909474bc55082389e52db4900c78ee3526ac092cfcda32a333666e0e2b5957f",
+  "mode": "offload_m3_v2",
+  "materialized": true,
+  "responses": 101,
+  "unique_inputs": 90,
+  "batches": 42,
+  "max_tokens": 65519,
+  "checked": 90,
+  "correct": 90,
+  "disconnected": 1,
+  "pages_read": 6852,
+  "seconds": 64.51625302800676,
+  "ssd_ngram": false,
+  "bonus": 0.15
+}

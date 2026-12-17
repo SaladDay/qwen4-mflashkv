@@ -1,0 +1,18 @@
+--- a/scripts/bench_fullcard_sglang.py
++++ b/scripts/bench_fullcard_sglang.py
+@@ -480,9 +480,4 @@
+                     lpos, seq_lens, defer_expansion=True,
+                 )
+-            pre_i32 = pre_comp_lens.int().contiguous()
+-            if resident_only and ctrl.next_ids is None:
+-                logits = ctrl.score_resident(q_idx, q_for_score, comp_cache, page_table, pre_i32,
+-                                             row_reqs, max_model_len)
+-                return fast_topk(logits, pre_i32, topk=idx_mod.block_topk, row_starts=None)
+             logits = qsa_mqa_decode(
+                 q_for_score,
+@@ -493,4 +488,5 @@
+                 min_scored_len=idx_mod.block_topk,
+             )
++            pre_i32 = pre_comp_lens.to(torch.int32)
+             args = (ctrl.eng, q_idx, q_for_score.shape[0], logits.shape[1],
+                     logits.data_ptr(), pre_i32.data_ptr(), row_reqs.data_ptr())

@@ -1,0 +1,63 @@
+{
+  "active_ms": {
+    "FP8 linear": 3.3449943,
+    "GDN": 0.3286767,
+    "Indexer": 4.313781425,
+    "KV management": 0.207538,
+    "MoE": 2.902254275,
+    "Other": 2.356830225,
+    "Other GEMM": 2.6329778,
+    "Sparse attention": 0.226373925
+  },
+  "counters": {
+    "Concurrent": {
+      "DRAM Read Bandwidth": 62.707207207207205,
+      "DRAM Write Bandwidth": 3.4054054054054053,
+      "SM Issue": 13.572072072072071,
+      "SMs Active": 74.40765765765765,
+      "Tensor Active": 11.74099099099099,
+      "samples": 444
+    },
+    "FP8 linear": {
+      "DRAM Read Bandwidth": 47.71474358974359,
+      "DRAM Write Bandwidth": 0.8677884615384616,
+      "SM Issue": 4.604166666666667,
+      "SMs Active": 54.35977564102564,
+      "Tensor Active": 45.1963141025641,
+      "samples": 1248
+    },
+    "Graph": {
+      "DRAM Read Bandwidth": 47.591665602519896,
+      "DRAM Write Bandwidth": 2.7655897501383393,
+      "SM Issue": 9.161665176861193,
+      "SMs Active": 60.67096581960584,
+      "Tensor Active": 12.77074022049121,
+      "samples": 23493
+    },
+    "Indexer": {
+      "DRAM Read Bandwidth": 64.87583035258048,
+      "DRAM Write Bandwidth": 2.078180889115994,
+      "SM Issue": 12.225855901890649,
+      "SMs Active": 71.02912621359224,
+      "Tensor Active": 4.029637199795605,
+      "samples": 1957
+    }
+  },
+  "exclusive_ms": {
+    "Concurrent": 4.4089475,
+    "FP8 linear": 2.1454574,
+    "GDN": 0.215349475,
+    "Indexer": 2.13642965,
+    "KV management": 0.030108975,
+    "MoE": 0.7574587,
+    "Other": 1.259714225,
+    "Other GEMM": 0.324888275,
+    "Sparse attention": 0.20902585
+  },
+  "graph_ms": 11.75298055,
+  "overlap_pct": 97.3843726083312,
+  "read_ms": 0.685975,
+  "remaining_ms": 0.24765795000000002,
+  "trailing_ms": 0.0001016,
+  "uncovered_ms": 0.01794255
+}

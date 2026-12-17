@@ -1,0 +1,330 @@
+{
+  "pilotmoe": {
+    "run": "pilot-moe",
+    "step": 64,
+    "mode": "moe",
+    "sha256": "82c0f1462d63e4c685b3e3be1522e0ef5da7fbb62345972008a7cb7553000425",
+    "changed": 33703319,
+    "new_tensors": 0,
+    "changed_key_rows": 0,
+    "tensors": {
+      "block_inject_weight": {
+        "tensors": 80,
+        "entries": 2621440,
+        "changed": 292418,
+        "relative_l2": 0.00011579717830176069
+      },
+      "hc_norm": {
+        "tensors": 80,
+        "entries": 655360,
+        "changed": 148314,
+        "relative_l2": 0.000809112718106198
+      },
+      "input_mix_weight_down": {
+        "tensors": 80,
+        "entries": 167772160,
+        "changed": 16210808,
+        "relative_l2": 0.00015201515011183274
+      },
+      "input_mix_weight_up": {
+        "tensors": 80,
+        "entries": 167772160,
+        "changed": 10261662,
+        "relative_l2": 6.759457948418043e-05
+      },
+      "index_qk_proj": {
+        "tensors": 10,
+        "entries": 10485760,
+        "changed": 6790117,
+        "relative_l2": 0.0031365670632703133
+      }
+    }
+  },
+  "pilotres": {
+    "run": "pilot-residual",
+    "step": 64,
+    "mode": "residual",
+    "sha256": "804c08be41f1aeca15b1bd0d5ad7550d0e70f94c5e931fdcd2dc39f3e92aec56",
+    "changed": 33270424,
+    "new_tensors": 0,
+    "changed_key_rows": 0,
+    "tensors": {
+      "block_inject_weight": {
+        "tensors": 80,
+        "entries": 2621440,
+        "changed": 275274,
+        "relative_l2": 9.992803760805939e-05
+      },
+      "hc_norm": {
+        "tensors": 80,
+        "entries": 655360,
+        "changed": 144576,
+        "relative_l2": 0.0008007631602293061
+      },
+      "input_mix_weight_down": {
+        "tensors": 80,
+        "entries": 167772160,
+        "changed": 15822877,
+        "relative_l2": 0.00014850130449283974
+      },
+      "input_mix_weight_up": {
+        "tensors": 80,
+        "entries": 167772160,
+        "changed": 10191367,
+        "relative_l2": 6.8476159709248e-05
+      },
+      "index_qk_proj": {
+        "tensors": 10,
+        "entries": 10485760,
+        "changed": 6836330,
+        "relative_l2": 0.0031728659365227604
+      }
+    }
+  },
+  "moe": {
+    "run": "moe",
+    "step": 896,
+    "mode": "moe",
+    "sha256": "7014c09390ef1df65167239f4a9fd4be2936270e3029b9cfa7887f8a02292693",
+    "changed": 123932210,
+    "new_tensors": 0,
+    "changed_key_rows": 0,
+    "tensors": {
+      "block_inject_weight": {
+        "tensors": 80,
+        "entries": 2621440,
+        "changed": 1065355,
+        "relative_l2": 0.0016616182201802936
+      },
+      "hc_norm": {
+        "tensors": 80,
+        "entries": 655360,
+        "changed": 453830,
+        "relative_l2": 0.007481467995797633
+      },
+      "input_mix_weight_down": {
+        "tensors": 80,
+        "entries": 167772160,
+        "changed": 65799051,
+        "relative_l2": 0.0018617379797101598
+      },
+      "input_mix_weight_up": {
+        "tensors": 80,
+        "entries": 167772160,
+        "changed": 46508593,
+        "relative_l2": 0.0010334222661943283
+      },
+      "index_qk_proj": {
+        "tensors": 10,
+        "entries": 10485760,
+        "changed": 10105381,
+        "relative_l2": 0.042515767741690316
+      }
+    }
+  },
+  "residual": {
+    "run": "residual",
+    "step": 896,
+    "mode": "residual",
+    "sha256": "2ad852a07eab47af1819feb8d896db0ede84109d2646dc646a5e73ae2d2c8202",
+    "changed": 120791379,
+    "new_tensors": 0,
+    "changed_key_rows": 0,
+    "tensors": {
+      "block_inject_weight": {
+        "tensors": 80,
+        "entries": 2621440,
+        "changed": 1009029,
+        "relative_l2": 0.0010821316126284283
+      },
+      "hc_norm": {
+        "tensors": 80,
+        "entries": 655360,
+        "changed": 439200,
+        "relative_l2": 0.007217678581735972
+      },
+      "input_mix_weight_down": {
+        "tensors": 80,
+        "entries": 167772160,
+        "changed": 63700586,
+        "relative_l2": 0.0019021162732531613
+      },
+      "input_mix_weight_up": {
+        "tensors": 80,
+        "entries": 167772160,
+        "changed": 45511332,
+        "relative_l2": 0.001075226180966917
+      },
+      "index_qk_proj": {
+        "tensors": 10,
+        "entries": 10485760,
+        "changed": 10131232,
+        "relative_l2": 0.04499980684761507
+      }
+    }
+  },
+  "residual448": {
+    "run": "residual",
+    "step": 448,
+    "mode": "residual",
+    "sha256": "60646888410283ffcaf1e182aaf47d4f0f2254329ae375879c2dea24cbd3f343",
+    "changed": 112385502,
+    "new_tensors": 0,
+    "changed_key_rows": 0,
+    "tensors": {
+      "block_inject_weight": {
+        "tensors": 80,
+        "entries": 2621440,
+        "changed": 929989,
+        "relative_l2": 0.0008802462679567645
+      },
+      "hc_norm": {
+        "tensors": 80,
+        "entries": 655360,
+        "changed": 420867,
+        "relative_l2": 0.005886855462209149
+      },
+      "input_mix_weight_down": {
+        "tensors": 80,
+        "entries": 167772160,
+        "changed": 59035477,
+        "relative_l2": 0.0015340220475639514
+      },
+      "input_mix_weight_up": {
+        "tensors": 80,
+        "entries": 167772160,
+        "changed": 41952445,
+        "relative_l2": 0.0008549009437933635
+      },
+      "index_qk_proj": {
+        "tensors": 10,
+        "entries": 10485760,
+        "changed": 10046724,
+        "relative_l2": 0.03569782587387261
+      }
+    }
+  },
+  "moe448": {
+    "run": "moe",
+    "step": 448,
+    "mode": "moe",
+    "sha256": "e6befccb79ec392240dd3d78cb46321c56684d45ef7623b15da0b2ed407d8b62",
+    "changed": 115020495,
+    "new_tensors": 0,
+    "changed_key_rows": 0,
+    "tensors": {
+      "block_inject_weight": {
+        "tensors": 80,
+        "entries": 2621440,
+        "changed": 987676,
+        "relative_l2": 0.0013304384395973257
+      },
+      "hc_norm": {
+        "tensors": 80,
+        "entries": 655360,
+        "changed": 433014,
+        "relative_l2": 0.006076422601216026
+      },
+      "input_mix_weight_down": {
+        "tensors": 80,
+        "entries": 167772160,
+        "changed": 60912302,
+        "relative_l2": 0.001521418790414409
+      },
+      "input_mix_weight_up": {
+        "tensors": 80,
+        "entries": 167772160,
+        "changed": 42663922,
+        "relative_l2": 0.0008245448274171597
+      },
+      "index_qk_proj": {
+        "tensors": 10,
+        "entries": 10485760,
+        "changed": 10023581,
+        "relative_l2": 0.03435632875005735
+      }
+    }
+  },
+  "moe224": {
+    "run": "moe",
+    "step": 224,
+    "mode": "moe",
+    "sha256": "d6e91e3e0a257c917f513604d5b811ab8e8342be4a23cb01113794d17eb2d956",
+    "changed": 92714212,
+    "new_tensors": 0,
+    "changed_key_rows": 0,
+    "tensors": {
+      "block_inject_weight": {
+        "tensors": 80,
+        "entries": 2621440,
+        "changed": 809351,
+        "relative_l2": 0.0008211938499853463
+      },
+      "hc_norm": {
+        "tensors": 80,
+        "entries": 655360,
+        "changed": 374809,
+        "relative_l2": 0.0039800862425195364
+      },
+      "input_mix_weight_down": {
+        "tensors": 80,
+        "entries": 167772160,
+        "changed": 48796308,
+        "relative_l2": 0.0009798194923069576
+      },
+      "input_mix_weight_up": {
+        "tensors": 80,
+        "entries": 167772160,
+        "changed": 32976499,
+        "relative_l2": 0.0004932008122726444
+      },
+      "index_qk_proj": {
+        "tensors": 10,
+        "entries": 10485760,
+        "changed": 9757245,
+        "relative_l2": 0.02090976622699957
+      }
+    }
+  },
+  "residual224": {
+    "run": "residual",
+    "step": 224,
+    "mode": "residual",
+    "sha256": "cef466d5af0ff7ad02b2759786c3498af7a7a67e6c42331772ff0623cf433cff",
+    "changed": 91957299,
+    "new_tensors": 0,
+    "changed_key_rows": 0,
+    "tensors": {
+      "block_inject_weight": {
+        "tensors": 80,
+        "entries": 2621440,
+        "changed": 774266,
+        "relative_l2": 0.0005890997186979774
+      },
+      "hc_norm": {
+        "tensors": 80,
+        "entries": 655360,
+        "changed": 368809,
+        "relative_l2": 0.003937993159980623
+      },
+      "input_mix_weight_down": {
+        "tensors": 80,
+        "entries": 167772160,
+        "changed": 47876307,
+        "relative_l2": 0.000979017741856346
+      },
+      "input_mix_weight_up": {
+        "tensors": 80,
+        "entries": 167772160,
+        "changed": 33157365,
+        "relative_l2": 0.0005199616879429678
+      },
+      "index_qk_proj": {
+        "tensors": 10,
+        "entries": 10485760,
+        "changed": 9780552,
+        "relative_l2": 0.021211748287090604
+      }
+    }
+  }
+}

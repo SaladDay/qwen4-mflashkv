@@ -1,0 +1,17 @@
+{
+  "train_packets": 5220,
+  "train_tokens": 257900317,
+  "longbench_v2_questions": 503,
+  "ifeval_prompts": 541,
+  "ifeval_complete_prompt_matches": 0,
+  "longbench_complete_question_matches": 2,
+  "longbench_matches": [
+    8,
+    352
+  ],
+  "overlap_training_packet": "reason-00035",
+  "matched_training_packet_used_in_joint_training": false,
+  "mean_sketch_fraction": 0.00010129562283790366,
+  "median_sketch_fraction": 0.0,
+  "max_sketch_fraction": 0.011182058869334995
+}

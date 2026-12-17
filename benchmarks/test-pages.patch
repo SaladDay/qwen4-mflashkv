@@ -1,0 +1,94 @@
+--- a/src/mflashkv_qwen4_local.cu
++++ b/src/mflashkv_qwen4_local.cu
+@@ -25,7 +25,6 @@
+     QwenBonus bonus;
+     qplan::Counters stats;
+     uint32_t valid[MAX_BS], resolved[MAX_BS * TOPK_BLKS], tails[MAX_BS];
+-    mflashkv::IoBatch batch;
+     uint32_t count;
+     mflashkv::IoRequest requests[qplan::kCapacity];
+     mflashkv::IoStatus results[qplan::kCapacity];
+@@ -207,8 +206,26 @@
+     if (rc) throw rc;
+ }
+
++// Quality tests only. No NVMe device or timing results.
++__global__ void copy_test_pages(Device* d, uint8_t* store, bool write) {
++    for (unsigned i = blockIdx.x; i < d->count; i += gridDim.x) {
++        const auto req = d->requests[i];
++        if (req.block_id >= kPages || !req.address) {
++            if (!threadIdx.x) d->results[i].code = mflashkv::IoCode::TransportError;
++            continue;
++        }
++        uint8_t* page = store + req.block_id * BLOCK_BYTES;
++        for (int j = threadIdx.x; j < BLOCK_BYTES; j += blockDim.x) {
++            if (write) page[j] = req.address[j];
++            else req.address[j] = page[j];
++        }
++        if (!threadIdx.x) d->results[i].code = mflashkv::IoCode::Success;
++    }
++}
++
+ struct Engine {
+-    io::IoLink link;
++    void* backing = nullptr;
++    uint8_t* store = nullptr;
+     qplan::Planner planner;
+     cudaStream_t prefetch = nullptr;
+     cudaEvent_t requests_ready = nullptr, io_done = nullptr;
+@@ -220,10 +237,7 @@
+
+     ~Engine() {
+         cudaDeviceSynchronize();
+-        if (link.resources) {
+-            int rc = io::close_link(&link);
+-            if (rc) fprintf(stderr, "MFlashKV close_link failed: %d\n", rc);
+-        }
++        if (backing) cudaFreeHost(backing);
+         if (prefetch) cudaStreamDestroy(prefetch);
+         if (requests_ready) cudaEventDestroy(requests_ready);
+         if (io_done) cudaEventDestroy(io_done);
+@@ -246,12 +260,9 @@
+     }
+
+     void init(int slots) {
+-        io::LocalLinkOptions opts;
+-        check(cudaGetDevice(&opts.gpu));
+-        opts.block_count = kPages + ngram_pages;
+-        check_io(io::open_local_link(opts, &link));
+-        if (link.remote.memory.buffer_kind != MFLASHKV_BUFFER_SHARED)
+-            throw std::runtime_error("requires a dedicated MFlashKV Shared partition");
++        if (ngram_pages || kPages > 22282240) throw -EINVAL;
++        check(cudaHostAlloc(&backing, size_t(kPages) * BLOCK_BYTES, cudaHostAllocMapped));
++        check(cudaHostGetDevicePointer(&store, backing, 0));
+         if (spill == 2) {
+             check(cudaStreamCreateWithFlags(&prefetch, cudaStreamNonBlocking));
+             check(cudaEventCreateWithFlags(&requests_ready, cudaEventDisableTiming));
+@@ -260,8 +271,6 @@
+         planner.init(slots);
+         check(cudaMalloc(&d, sizeof(Device)));
+         check(cudaMemset(d, 0, sizeof(Device)));
+-        mflashkv::IoBatch batch{link.device, {d->requests, &d->count, qplan::kCapacity}, d->results};
+-        check(cudaMemcpy(&d->batch, &batch, sizeof(batch), cudaMemcpyHostToDevice));
+         reset();
+     }
+
+@@ -278,11 +287,11 @@
+     }
+
+     void submit(Operation op, cudaStream_t stream) {
+-        check_io(io::submit_batches(&d->batch, 1, stream, op));
++        copy_test_pages<<<512, 256, 0, stream>>>(d, store, op == Operation::Write);
++        check(cudaGetLastError());
+     }
+
+     void finish(cudaStream_t stream) {
+-        check_io(io::finish_batches(&d->batch, 1, stream, io::ReadPolicy::Pipelined));
+         complete<<<1, 512, 0, stream>>>(d);
+         check(cudaGetLastError());
+     }
+@@ -411,3 +420,4 @@
+ extern "C" {
++int mflash_cg_test_pages() { return 1; }
+ int mflash_cg_uses_local() { return 1; }
+ int mflash_cg_local_blocks() { return kPages; }

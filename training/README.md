@@ -1,5 +1,7 @@
 # Learning the L−3 prefetch query
 
+For the released L−1 schedule, see [Training Qwen4 for early page selection](native/README.md). The two experiments share the audited corpus. Only the L−3 heads require the full teacher capture.
+
 Qwen4-35B-A3B has ten sparse attention layers, numbered 3, 7, …, 39 from zero. At each layer L we want to know which 4-token KV pages to read before attention needs them. The input to the predictor is the **current token's pre-FFN state at L−3**. The target is the index query at L. Qwen4 stays frozen.
 
 Each head maps a 2,048-dimensional state to four 128-dimensional query heads. One matrix produces two 512-dimensional vectors from the RMS-normalized input. We add the first vector to a linear projection of the second after SiLU. The serving indexer supplies the original query normalization, RoPE and FP8 conversion. All ten heads together contain 23,592,960 parameters and use 45 MiB in BF16.

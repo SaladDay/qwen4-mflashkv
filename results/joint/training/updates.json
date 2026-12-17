@@ -1,0 +1,317 @@
+{
+  "large224": {
+    "sha256": "3465293a8c09afe407c5912d7cdf488309c7e38ecf055438343118a6bf107320",
+    "run": "expanded",
+    "step": 224,
+    "tensors": {
+      "proj": {
+        "tensors": 10,
+        "params": 20971520,
+        "changed": 20088292,
+        "zero_updates": 0,
+        "rel_l2": 0.04404097114074253
+      },
+      "up": {
+        "tensors": 10,
+        "params": 2621440,
+        "changed": 2492002,
+        "zero_updates": 0,
+        "rel_l2": 0.02855283746118544
+      },
+      "block_inject_weight": {
+        "tensors": 80,
+        "params": 2621440,
+        "changed": 760522,
+        "zero_updates": 0,
+        "rel_l2": 0.0005694729295494136
+      },
+      "hc_norm": {
+        "tensors": 80,
+        "params": 655360,
+        "changed": 363320,
+        "zero_updates": 0,
+        "rel_l2": 0.0034315478135099296
+      },
+      "input_mix_weight_down": {
+        "tensors": 80,
+        "params": 167772160,
+        "changed": 46838878,
+        "zero_updates": 0,
+        "rel_l2": 0.0008579470525628094
+      },
+      "input_mix_weight_up": {
+        "tensors": 80,
+        "params": 167772160,
+        "changed": 31822468,
+        "zero_updates": 0,
+        "rel_l2": 0.000414337712557729
+      }
+    }
+  },
+  "small224": {
+    "sha256": "4c3e91d2d7233402870482803473a0336fc739f3438e1fceb467073d8f9737ca",
+    "run": "compact",
+    "step": 224,
+    "tensors": {
+      "proj": {
+        "tensors": 10,
+        "params": 20971520,
+        "changed": 20084383,
+        "zero_updates": 0,
+        "rel_l2": 0.04405709580193301
+      },
+      "up": {
+        "tensors": 10,
+        "params": 2621440,
+        "changed": 2491318,
+        "zero_updates": 0,
+        "rel_l2": 0.02848381042711412
+      },
+      "block_inject_weight": {
+        "tensors": 80,
+        "params": 2621440,
+        "changed": 780996,
+        "zero_updates": 0,
+        "rel_l2": 0.000612220250290876
+      },
+      "hc_norm": {
+        "tensors": 80,
+        "params": 655360,
+        "changed": 370246,
+        "zero_updates": 0,
+        "rel_l2": 0.0036637504743149106
+      }
+    }
+  },
+  "large448": {
+    "sha256": "a4700e30e635090703f1f64211ce4f3846f25b288ba2c47b47ceadb80ad7f554",
+    "run": "expanded",
+    "step": 448,
+    "tensors": {
+      "proj": {
+        "tensors": 10,
+        "params": 20971520,
+        "changed": 20371035,
+        "zero_updates": 0,
+        "rel_l2": 0.06743719736264336
+      },
+      "up": {
+        "tensors": 10,
+        "params": 2621440,
+        "changed": 2530428,
+        "zero_updates": 0,
+        "rel_l2": 0.04564982231283445
+      },
+      "block_inject_weight": {
+        "tensors": 80,
+        "params": 2621440,
+        "changed": 923651,
+        "zero_updates": 0,
+        "rel_l2": 0.0008707958822793323
+      },
+      "hc_norm": {
+        "tensors": 80,
+        "params": 655360,
+        "changed": 418277,
+        "zero_updates": 0,
+        "rel_l2": 0.00487616841603162
+      },
+      "input_mix_weight_down": {
+        "tensors": 80,
+        "params": 167772160,
+        "changed": 58184327,
+        "zero_updates": 0,
+        "rel_l2": 0.001308821754590979
+      },
+      "input_mix_weight_up": {
+        "tensors": 80,
+        "params": 167772160,
+        "changed": 40405237,
+        "zero_updates": 0,
+        "rel_l2": 0.0006390583668881544
+      }
+    }
+  },
+  "full": {
+    "sha256": "7b9117491c035b7114374107907c6cd713c58fa779fdc9924996bceaa2c6162d",
+    "run": "expanded",
+    "step": 896,
+    "tensors": {
+      "proj": {
+        "tensors": 10,
+        "params": 20971520,
+        "changed": 20452199,
+        "zero_updates": 0,
+        "rel_l2": 0.07878072502341069
+      },
+      "up": {
+        "tensors": 10,
+        "params": 2621440,
+        "changed": 2540831,
+        "zero_updates": 0,
+        "rel_l2": 0.054365413519490986
+      },
+      "block_inject_weight": {
+        "tensors": 80,
+        "params": 2621440,
+        "changed": 990397,
+        "zero_updates": 0,
+        "rel_l2": 0.0010425729188870254
+      },
+      "hc_norm": {
+        "tensors": 80,
+        "params": 655360,
+        "changed": 435631,
+        "zero_updates": 0,
+        "rel_l2": 0.005625888105306344
+      },
+      "input_mix_weight_down": {
+        "tensors": 80,
+        "params": 167772160,
+        "changed": 62255715,
+        "zero_updates": 0,
+        "rel_l2": 0.001542200255338112
+      },
+      "input_mix_weight_up": {
+        "tensors": 80,
+        "params": 167772160,
+        "changed": 43370708,
+        "zero_updates": 0,
+        "rel_l2": 0.000748693161252295
+      }
+    }
+  },
+  "small": {
+    "sha256": "ee4a93799ae75b33868a2eda346bb6fe589700e8436ea25a322cf3ae43462318",
+    "run": "compact",
+    "step": 896,
+    "tensors": {
+      "proj": {
+        "tensors": 10,
+        "params": 20971520,
+        "changed": 20458387,
+        "zero_updates": 0,
+        "rel_l2": 0.0797253979563026
+      },
+      "up": {
+        "tensors": 10,
+        "params": 2621440,
+        "changed": 2542038,
+        "zero_updates": 0,
+        "rel_l2": 0.05493092545855799
+      },
+      "block_inject_weight": {
+        "tensors": 80,
+        "params": 2621440,
+        "changed": 1035797,
+        "zero_updates": 0,
+        "rel_l2": 0.0011617359067365109
+      },
+      "hc_norm": {
+        "tensors": 80,
+        "params": 655360,
+        "changed": 446104,
+        "zero_updates": 0,
+        "rel_l2": 0.006286368349459559
+      }
+    }
+  },
+  "iso": {
+    "sha256": "cc95d5a8afe286a02bfee0567d1ae43c8080e9cf8163e10af6d961f2b8f1d46c",
+    "run": "isolated",
+    "step": 896,
+    "tensors": {
+      "proj": {
+        "tensors": 10,
+        "params": 20971520,
+        "changed": 20461418,
+        "zero_updates": 0,
+        "rel_l2": 0.08017757865742911
+      },
+      "up": {
+        "tensors": 10,
+        "params": 2621440,
+        "changed": 2542231,
+        "zero_updates": 0,
+        "rel_l2": 0.05503448145225445
+      },
+      "block_inject_weight": {
+        "tensors": 80,
+        "params": 2621440,
+        "changed": 887469,
+        "zero_updates": 0,
+        "rel_l2": 0.0007227038074224659
+      },
+      "hc_norm": {
+        "tensors": 80,
+        "params": 655360,
+        "changed": 408673,
+        "zero_updates": 0,
+        "rel_l2": 0.004036536241969691
+      },
+      "input_mix_weight_down": {
+        "tensors": 80,
+        "params": 167772160,
+        "changed": 55875585,
+        "zero_updates": 0,
+        "rel_l2": 0.0010416268186886218
+      },
+      "input_mix_weight_up": {
+        "tensors": 80,
+        "params": 167772160,
+        "changed": 39803553,
+        "zero_updates": 0,
+        "rel_l2": 0.0005463553308108895
+      }
+    }
+  },
+  "rel": {
+    "sha256": "75b8311644df1ddeea4b83c7a16bdba16c0fdea517e77341dd8be97c8e0ea332",
+    "run": "relative",
+    "step": 896,
+    "tensors": {
+      "proj": {
+        "tensors": 10,
+        "params": 20971520,
+        "changed": 18044744,
+        "zero_updates": 0,
+        "rel_l2": 0.01198305636533567
+      },
+      "up": {
+        "tensors": 10,
+        "params": 2621440,
+        "changed": 2173480,
+        "zero_updates": 0,
+        "rel_l2": 0.008789357172419205
+      },
+      "block_inject_weight": {
+        "tensors": 80,
+        "params": 2621440,
+        "changed": 870946,
+        "zero_updates": 0,
+        "rel_l2": 0.0006904911297063851
+      },
+      "hc_norm": {
+        "tensors": 80,
+        "params": 655360,
+        "changed": 400309,
+        "zero_updates": 0,
+        "rel_l2": 0.003827361810884711
+      },
+      "input_mix_weight_down": {
+        "tensors": 80,
+        "params": 167772160,
+        "changed": 54081873,
+        "zero_updates": 0,
+        "rel_l2": 0.0009803623442611114
+      },
+      "input_mix_weight_up": {
+        "tensors": 80,
+        "params": 167772160,
+        "changed": 38563041,
+        "zero_updates": 0,
+        "rel_l2": 0.0005180478223011589
+      }
+    }
+  }
+}

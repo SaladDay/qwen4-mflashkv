@@ -9,23 +9,33 @@ model=$(realpath "${MODEL:?Set MODEL to the NVFP4 checkpoint directory}")
 work=$(realpath "${WORK:?Set WORK to a private, writable experiment directory}")
 test -f "$model/config.json" && test -d "$work" || exit 1
 test "$#" -gt 0
+device=()
+if [[ "$1" == --agent ]]; then
+  # Paired quality tests use a mapped store. Never attach an NVMe target.
+  [[ $# == 2 && "$2" =~ ^(original|distill)$ && -z "${SHARED_PARTITION:-}" && "$gpu" != cpu ]]
+  test -f "$work/pages.so"
+  image=$(cat "$root/benchmarks/agents/image.txt")
+  device+=(-i --user "$(id -u):$(id -g)" --cap-drop ALL --security-opt no-new-privileges
+           -e MFLASHKV_LIB_PATH=/work/pages.so)
+  set -- python3 -u -B /bench/benchmarks/agents/motor.py "$2"
+fi
 rt=$(mktemp -d)
 trap 'rm -rf -- "$rt"' EXIT
 docker run --rm --network none --read-only --user "$(id -u):$(id -g)" \
   -v "$model:/model:ro" -v "$rt:/overrides" -v "$root/runtime/prepare.py:/prepare.py:ro" \
   --entrypoint python3 "$image" -B /prepare.py
 
-device=()
 if [[ "$gpu" != cpu ]]; then
-  device+=(--gpus "device=$gpu" -e LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libcuda.so.1)
+  device+=(--gpus "\"device=$gpu\"" -e LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libcuda.so.1)
 fi
 if [[ -n "${SHARED_PARTITION:-}" ]]; then
   # This path is a confirmation of the already active target. It is never opened by the container.
   part=$(realpath "$SHARED_PARTITION")
   lib=$(realpath "${LOCAL_LIB:?Select an explicit Local build for the scratch partition}")
-  [[ "$gpu" != cpu && -b "$part" && -f "$lib" && -c /dev/mflashkv_target ]]
-  [[ "$(lsblk -dnro TYPE "$part")" == part && "$(cat /sys/module/mflashkv_target/parameters/shared)" == "$part" ]]
-  [[ -z "$(lsblk -nrpo MOUNTPOINTS "$part" | tr -d '[:space:]')" ]]
+  [[ "$gpu" != cpu && -b "$part" && -f "$lib" && -c /dev/mflashkv_target ]] || exit 1
+  [[ "$(cat /sys/module/mflashkv_target/parameters/shared)" == "$part" ]] || exit 1
+  layout=$(lsblk -nrpo TYPE,MOUNTPOINTS "$part")
+  [[ "$layout" =~ ^part[[:space:]]*$ ]] || exit 1
   exec 9>/run/lock/qwen4-mflashkv.lock
   flock -n 9
   echo "Raw writes enabled on $part. Existing data will be lost." >&2

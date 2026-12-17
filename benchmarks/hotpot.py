@@ -11,8 +11,7 @@ import string
 import numpy as np
 from transformers import AutoTokenizer
 
-from packets import chat_frame
-from prompt_batch import load_batch, sha
+from prompt_batch import chat_frame, load_batch, sha
 from prepare import records
 
 

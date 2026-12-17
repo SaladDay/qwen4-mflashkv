@@ -76,8 +76,19 @@ def objective(q, batch):
     # Compare each teacher page and the predictor's hard negatives. Exclude
     # the possibly just-completed page, which does not exist yet at L-3.
     pages = torch.cat([batch["pages"], hard], dim=1)
+    delta = alignment(q, teacher, keys, pages, lengths, batch["mass"])
+    return 1 - F.cosine_similarity(q, teacher, dim=-1).mean() + delta
+
+
+def alignment(q, teacher, keys, pages, lengths, mass):
+    """Match relative scores on teacher pages and the actual predicted candidates."""
     valid = pages < lengths[:, None]
     k = keys[pages.masked_fill(~valid, 0)].view(FP8).float()
+    return relative_scores(q, teacher, k, valid, mass)
+
+
+def relative_scores(q, teacher, k, valid, mass):
+    """Compare scores on 512 reference pages and 512 candidates per query."""
     rounded = q + (q.to(FP8).float() - q).detach()
     qs = torch.cat([rounded, teacher], dim=1)
     logits = torch.bmm(qs, k.transpose(1, 2))
@@ -86,11 +97,10 @@ def objective(q, batch):
     # A per-query shift cannot change a ranking.
     uniform = valid.float() / valid.sum(1, keepdim=True)
     delta = delta - (uniform * delta).sum(1, keepdim=True)
-    mass = F.pad(batch["mass"].float(), (0, 512)) * valid
+    mass = F.pad(mass.float(), (0, 512)) * valid
     weights = .5 * (uniform + F.normalize(mass, p=1, dim=1))
     rank = F.smooth_l1_loss(delta, torch.zeros_like(delta), reduction="none")
-    cosine = F.cosine_similarity(q, teacher, dim=-1).mean()
-    return 1 - cosine + .5 * (weights * rank).sum(1).mean()
+    return .5 * (weights * rank).sum(1).mean()
 
 
 @torch.no_grad()

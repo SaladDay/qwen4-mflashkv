@@ -1,0 +1,13 @@
+{
+  "train": 1792,
+  "dev": 24,
+  "tensors": 330,
+  "parameters": 351928320,
+  "seed": 16327,
+  "full": true,
+  "objective": "joint",
+  "manifest": "ed04ec2a0eaaaf9972a7257c71945af8350b9f9fae7f465bf97c916d98859465",
+  "shared": "residual",
+  "refine": "2ad852a07eab47af1819feb8d896db0ede84109d2646dc646a5e73ae2d2c8202",
+  "heads": null
+}

@@ -3,6 +3,7 @@
 #include "qwen_pure_lru.cuh"
 #include <mflashkv/cuda.hpp>
 #include <algorithm>
+#include <climits>
 #include <cstdio>
 #include <math_constants.h>
 #include <memory>
@@ -32,11 +33,18 @@ struct Device {
     uint8_t bounce[kChunk * BLOCK_BYTES];
 };
 
-__global__ void prepare_io(Device* d, int base, const int* ids, int n, uint8_t* data) {
+__global__ void prepare_io(Device* d, int base, const int* ids, int n, uint8_t* data, int limit = INT_MAX) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (!i) d->count = n;
-    if (i < n)
-        d->requests[i] = {uint64_t(base + (ids ? ids[i] : i)), data + size_t(i) * BLOCK_BYTES, 0};
+    if (i < n) {
+        int id = ids ? ids[i] : i;
+        if (unsigned(id) >= unsigned(limit)) {
+            // This can only be a gather. Keep even failed reads within the request.
+            atomicExch(&d->error, -EINVAL);
+            id = 0;
+        }
+        d->requests[i] = {uint64_t(base + id), data + size_t(i) * BLOCK_BYTES, 0};
+    }
 }
 
 // A failed fill invalidates the session's residency map. Stop the graph from
@@ -100,6 +108,58 @@ __global__ void mask_cold(io::LruView view, const int* bases, const int* rows,
     const int base = bases[row];
     if (base < 0 || j >= MAX_LOGICAL_BLKS - base || view[base + j] < 0)
         logits[size_t(b) * stride + j] = -CUDART_INF_F;
+}
+
+// Rescore 16 logical KV pages per warp. Consult the already updated directory
+// before touching compressed keys. A pending DMA transfer only writes payload KV.
+__global__ void score_resident(io::LruView view,
+        const int* bases, const int* rows, const int* lengths, int stride,
+        const unsigned* __restrict__ q, const unsigned* __restrict__ index,
+        const int* __restrict__ table, int table_width, int page_size, int pages,
+        float* logits) {
+    const int b = blockIdx.y, len = min(lengths[b], stride), row = rows[b];
+    const int lane = threadIdx.x & 31, g = lane / 4, t = lane % 4;
+    int start = (blockIdx.x * blockDim.x + threadIdx.x) / 32 * 16;
+    if (start >= len || len <= TOPK_BLKS) return;
+    int base = row > 0 && row < MAX_BS ? bases[row] : -1;
+    auto resident = [&](int j) {
+        return j < len && base >= 0 && j < MAX_LOGICAL_BLKS - base && view[base + j] >= 0;
+    };
+    auto key = [&](int j) {
+        int id = table[b * table_width + j / page_size];
+        return unsigned(id) < unsigned(pages) ? id * page_size + j % page_size : -1;
+    };
+    int i = start + g, j = i + 8;
+    bool a = resident(i), c = resident(j);
+    float s0 = -CUDART_INF_F, s1 = -CUDART_INF_F;
+    if (__any_sync(0xffffffff, a || c)) {
+        int u = a ? key(i) : -1, v = c ? key(j) : -1;
+        const unsigned* first = index + (u >= 0 ? u * 32 : 0) + t;
+        const unsigned* second = index + (v >= 0 ? v * 32 : 0) + t;
+        // MMA maps two rows and two adjacent query heads to each lane.
+        // Qwen4 uses four real heads. The four padded heads do not enter the sum.
+        const unsigned* h = q + (b * 8 + g) * 32 + t;
+        float r0 = 0, r1 = 0, r2 = 0, r3 = 0;
+        #pragma unroll
+        for (int part = 0; part < 32; part += 8) {
+            unsigned x = u >= 0 ? first[part] : 0, y = u >= 0 ? first[part+4] : 0;
+            unsigned z = v >= 0 ? second[part] : 0, w = v >= 0 ? second[part+4] : 0;
+            asm volatile(
+                "mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
+                "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                : "+f"(r0), "+f"(r1), "+f"(r2), "+f"(r3)
+                : "r"(x), "r"(z), "r"(y), "r"(w), "r"(h[part]), "r"(h[part+4]));
+        }
+        auto combine = [](float x, float y) {
+            float partial = fmaxf(x, 0.f) + fmaxf(y, 0.f);
+            return __fdividef(partial + __shfl_xor_sync(0xffffffff, partial, 1), sqrtf(128.f));
+        };
+        float p0 = combine(r0, r1), p1 = combine(r2, r3);
+        if (u >= 0) s0 = p0;
+        if (v >= 0) s1 = p1;
+    }
+    if (t == 0 && i < len) logits[b * stride + i] = s0;
+    if (t == 0 && j < len) logits[b * stride + j] = s1;
 }
 
 __global__ void qsa_tail_and_pages(int q, int tail_base, Device* d, io::LruView view,
@@ -437,6 +497,28 @@ int mflash_cg_read_prefill_to_gpu(Engine* e, int rs, int q, const int* ids,
     });
 }
 
+// One serialized stream owns the link until the last prefill write completes.
+// Page IDs stay on the GPU. Contiguous writes and gathered reads use the same batch.
+int mflash_cg_post_prefill(Engine* e, int rs, int q, int start, int n, const int* ids,
+                           uint8_t* data, cudaStream_t stream) {
+    return e->run([&] {
+        if (!data || !stream || n <= 0 || start < 0) throw -EINVAL;
+        int base = e->address(rs, q, start, n);
+        int limit = e->lengths[rs];
+        if (ids && (start || n > limit)) throw -EINVAL;
+        for (int i = 0; i < n; i += qplan::kCapacity) {
+            int count = std::min(n - i, qplan::kCapacity);
+            prepare_io<<<(count + 255) / 256, 256, 0, stream>>>(
+                e->d, base + (ids ? 0 : i), ids ? ids + i : nullptr, count,
+                data + size_t(i) * BLOCK_BYTES, ids ? limit : count);
+            check(cudaGetLastError());
+            e->submit(ids ? Operation::Read : Operation::Write, stream);
+            e->finish(stream);
+        }
+        if (!ids) e->lengths[rs] = std::max(limit, start + n);
+    });
+}
+
 int mflash_cg_write_ngram(Engine* e, uint8_t* data, uint32_t pages) {
     return e->run([&] {
         if (!data || pages > e->ngram_pages - e->loaded) throw -EINVAL;
@@ -504,6 +586,14 @@ void mflash_cg_finish_and_pack(Engine* e, int q, int bs, int stride, const uint8
     });
     // The standalone BF16 entry point captures one layer without a model hook.
     mflash_cg_wait_writeback(e, st);
+}
+
+void mflash_cg_score_resident(Engine* e, int layer, int batch, int stride,
+        const unsigned* q, const unsigned* index, const int* table, int table_width,
+        int page_size, int pages, const int* lengths, const int* rows, float* logits, cudaStream_t stream) {
+    score_resident<<<dim3((stride + 63) / 64, batch), 128, 0, stream>>>(
+        io::lru_view(e->planner.layers[layer]), e->d->bases, rows, lengths, stride,
+        q, index, table, table_width, page_size, pages, logits);
 }
 
 void mflash_cg_mask_cold(Engine* e, int q, int bs, int stride, float* logits,

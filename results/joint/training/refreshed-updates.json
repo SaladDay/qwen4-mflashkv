@@ -1,0 +1,84 @@
+{
+  "widenpilot": {
+    "run": "pilot-refreshed",
+    "step": 20,
+    "mode": "residual",
+    "sha256": "9f62134919d0f8dc6232fa3e2e4a32e966dbc1dc942defd90706d016fdcd1123",
+    "changed": 120791817,
+    "new_tensors": 0,
+    "changed_key_rows": 0,
+    "tensors": {
+      "block_inject_weight": {
+        "tensors": 80,
+        "entries": 2621440,
+        "changed": 1009027,
+        "relative_l2": 0.0010822228493237002
+      },
+      "hc_norm": {
+        "tensors": 80,
+        "entries": 655360,
+        "changed": 439193,
+        "relative_l2": 0.007219205118863336
+      },
+      "input_mix_weight_down": {
+        "tensors": 80,
+        "entries": 167772160,
+        "changed": 63701037,
+        "relative_l2": 0.0019022450461171725
+      },
+      "input_mix_weight_up": {
+        "tensors": 80,
+        "entries": 167772160,
+        "changed": 45511263,
+        "relative_l2": 0.0010752734554611311
+      },
+      "index_qk_proj": {
+        "tensors": 10,
+        "entries": 10485760,
+        "changed": 10131297,
+        "relative_l2": 0.04502542492081471
+      }
+    }
+  },
+  "widen": {
+    "run": "refreshed",
+    "step": 1792,
+    "mode": "residual",
+    "sha256": "c7a0042649eda57ab1350b3e96bc34b1bc60d49f55ff4c9de83c4a8dc250df16",
+    "changed": 133215138,
+    "new_tensors": 0,
+    "changed_key_rows": 0,
+    "tensors": {
+      "block_inject_weight": {
+        "tensors": 80,
+        "entries": 2621440,
+        "changed": 1156962,
+        "relative_l2": 0.0016068980436510076
+      },
+      "hc_norm": {
+        "tensors": 80,
+        "entries": 655360,
+        "changed": 481283,
+        "relative_l2": 0.010105273121307164
+      },
+      "input_mix_weight_down": {
+        "tensors": 80,
+        "entries": 167772160,
+        "changed": 70884456,
+        "relative_l2": 0.0026211846983601765
+      },
+      "input_mix_weight_up": {
+        "tensors": 80,
+        "entries": 167772160,
+        "changed": 50436322,
+        "relative_l2": 0.0014401039619981015
+      },
+      "index_qk_proj": {
+        "tensors": 10,
+        "entries": 10485760,
+        "changed": 10256115,
+        "relative_l2": 0.07095118610194613
+      }
+    }
+  }
+}

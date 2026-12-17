@@ -67,3 +67,69 @@ class PageWindow:
         return sparse_gqa_paged_prefill_triton(
             q.contiguous(), kv[:, 0], kv[:, 1], table[None, :], ids, bounds[:2], bounds[2:], scale, max_q=n
         )
+
+
+class StreamingWindow(PageWindow):
+    """Read once for a chunk as soon as the early index has chosen its pages."""
+
+    def __init__(self, ctrl):
+        super().__init__(ctrl)
+        self.io = torch.cuda.Stream()
+        self.transfer = ctrl.lib.mflash_cg_post_prefill
+        p, i = ctypes.c_void_p, ctypes.c_int
+        self.transfer.argtypes = [p, i, i, i, i, p, p, p]
+        self.tokens = torch.arange(4 * len(self.layers[0]), device="cuda", dtype=torch.int32)
+
+    def post(self, layer, raw, start=0, ids=None):
+        self.io.wait_stream(torch.cuda.current_stream())
+        raw.record_stream(self.io)
+        if ids is not None:
+            ids.record_stream(self.io)
+        rc = self.transfer(self.ctrl.eng, self.request, layer, start, len(raw),
+                           None if ids is None else ids.data_ptr(), raw.data_ptr(), self.io.cuda_stream)
+        if rc:
+            raise RuntimeError(f"Prefill transfer failed: {rc}")
+
+    def stage(self, layer, ids, batch):
+        n = len(ids)
+        total = int(batch.seq_lens_cpu[0])
+        prefix = total - n
+        if not prefix:
+            return
+        pool = self.layers[layer]
+        if total <= len(self.tokens):
+            self.plan = (pool, self.tokens[:total], prefix)
+            return
+        used = torch.zeros(total//4 + 2, dtype=torch.bool, device=ids.device)
+        # Only complete past pages can come from SSD. A padding ID marks the sentinel.
+        used.index_fill_(0, (ids[:, :2048:4] >> 2).flatten().long(), True)
+        pages = torch.nonzero(used[:prefix//4]).flatten()
+        cutoff = max(0, prefix//4 - len(pool))
+        cold = torch.nonzero(used[:cutoff]).flatten().int()
+        missing = len(cold)
+        raw = pool.new_empty((len(pages) + (n+3)//4, *pool.shape[1:]))
+        if missing:
+            self.post(layer, raw[:missing], ids=cold)
+        torch.index_select(pool, 0, pages[missing:] % len(pool), out=raw[missing:len(pages)])
+        self.hits += len(pages) - missing
+        self.reads += missing
+        table = torch.full((total,), -1, device=ids.device, dtype=torch.int32)
+        past = 4 * len(pages)
+        slots = torch.arange(past+n, device=ids.device, dtype=torch.int32)
+        table[:prefix].view(-1,4)[pages] = slots[:past].view(-1,4)
+        table[prefix:] = slots[past:]
+        self.plan = (raw, table, past)
+
+    def attend(self, req, layer, prefix, q, k, v, ids, scale):
+        from sglang.srt.layers.attention.qsa.sparse_attn import sparse_gqa_paged_prefill_triton
+
+        (raw, table, past), self.plan = self.plan, None
+        kv = raw.view(torch.float8_e4m3fn).view(-1, 2, 2, 256)
+        n = len(q)
+        kv[past:past+n, 0].copy_(k[:n].reshape(n, 2, 256))
+        kv[past:past+n, 1].copy_(v[:n].reshape(n, 2, 256))
+        bounds = torch.tensor([0, n, prefix+n], device=q.device, dtype=torch.int32)
+        torch.cuda.current_stream().wait_stream(self.io)
+        return sparse_gqa_paged_prefill_triton(
+            q.contiguous(), kv[:, 0], kv[:, 1], table[None, :], ids, bounds[:2], bounds[2:], scale, max_q=n
+        )

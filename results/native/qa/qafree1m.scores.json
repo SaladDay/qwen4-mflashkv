@@ -1,0 +1,450 @@
+[
+  {
+    "id": "5a73522d5542994cef4bc541",
+    "row": 0,
+    "parsed": true,
+    "em": 0,
+    "f1": 0.3333333333333333
+  },
+  {
+    "id": "5a8d0940554299585d9e379e",
+    "row": 0,
+    "parsed": true,
+    "em": 1,
+    "f1": 1.0
+  },
+  {
+    "id": "5ab1e75f554299340b525422",
+    "row": 0,
+    "parsed": true,
+    "em": 0,
+    "f1": 0.0
+  },
+  {
+    "id": "5abffda6554299012d1db55b",
+    "row": 0,
+    "parsed": true,
+    "em": 1,
+    "f1": 1.0
+  },
+  {
+    "id": "5ac3ba0455429939154138f2",
+    "row": 0,
+    "parsed": true,
+    "em": 1,
+    "f1": 1.0
+  },
+  {
+    "id": "5a86d7825542996432c571ec",
+    "row": 0,
+    "parsed": true,
+    "em": 1,
+    "f1": 1.0
+  },
+  {
+    "id": "5a7a70b355429941d65f2647",
+    "row": 0,
+    "parsed": true,
+    "em": 1,
+    "f1": 1.0
+  },
+  {
+    "id": "5a81ad9855429903bc27b9a3",
+    "row": 0,
+    "parsed": true,
+    "em": 0,
+    "f1": 0.2857142857142857
+  },
+  {
+    "id": "5ae200655542994d89d5b2f4",
+    "row": 1,
+    "parsed": true,
+    "em": 1,
+    "f1": 1.0
+  },
+  {
+    "id": "5a738b855542992d56e7e363",
+    "row": 1,
+    "parsed": true,
+    "em": 0,
+    "f1": 0.8571428571428571
+  },
+  {
+    "id": "5ae2c8b05542992decbdcd9d",
+    "row": 1,
+    "parsed": true,
+    "em": 1,
+    "f1": 1.0
+  },
+  {
+    "id": "5ab29cef554299449642c936",
+    "row": 1,
+    "parsed": true,
+    "em": 1,
+    "f1": 1.0
+  },
+  {
+    "id": "5ab8634e5542990e739ec8de",
+    "row": 1,
+    "parsed": true,
+    "em": 0,
+    "f1": 0.0
+  },
+  {
+    "id": "5a8220db5542995ce29dccc1",
+    "row": 1,
+    "parsed": true,
+    "em": 1,
+    "f1": 1.0
+  },
+  {
+    "id": "5a79b495554299148911fa3b",
+    "row": 1,
+    "parsed": true,
+    "em": 0,
+    "f1": 0.8
+  },
+  {
+    "id": "5adf33b35542993a75d26420",
+    "row": 1,
+    "parsed": true,
+    "em": 1,
+    "f1": 1.0
+  },
+  {
+    "id": "5ae1a8c05542997f29b3c0ec",
+    "row": 2,
+    "parsed": true,
+    "em": 0,
+    "f1": 0.0
+  },
+  {
+    "id": "5ae2c6bf554299492dc91c6c",
+    "row": 2,
+    "parsed": true,
+    "em": 1,
+    "f1": 1.0
+  },
+  {
+    "id": "5ab5057b5542991779162d56",
+    "row": 2,
+    "parsed": true,
+    "em": 0,
+    "f1": 0.3333333333333333
+  },
+  {
+    "id": "5a7b9fac554299294a54aa2f",
+    "row": 2,
+    "parsed": true,
+    "em": 1,
+    "f1": 1.0
+  },
+  {
+    "id": "5a8fb0be5542997ba9cb32ed",
+    "row": 2,
+    "parsed": true,
+    "em": 0,
+    "f1": 0.0
+  },
+  {
+    "id": "5ae527945542993aec5ec167",
+    "row": 2,
+    "parsed": true,
+    "em": 1,
+    "f1": 1.0
+  },
+  {
+    "id": "5a8c6342554299240d9c214a",
+    "row": 2,
+    "parsed": true,
+    "em": 1,
+    "f1": 1.0
+  },
+  {
+    "id": "5ae8096f5542994a481bbe99",
+    "row": 2,
+    "parsed": true,
+    "em": 0,
+    "f1": 0.7272727272727273
+  },
+  {
+    "id": "5a8b397955429971feec4674",
+    "row": 3,
+    "parsed": true,
+    "em": 1,
+    "f1": 1.0
+  },
+  {
+    "id": "5a8bd4d65542997f31a41dd8",
+    "row": 3,
+    "parsed": true,
+    "em": 1,
+    "f1": 1.0
+  },
+  {
+    "id": "5ab2a308554299340b52553b",
+    "row": 3,
+    "parsed": true,
+    "em": 1,
+    "f1": 1.0
+  },
+  {
+    "id": "5adfd22255429906c02daa4f",
+    "row": 3,
+    "parsed": true,
+    "em": 1,
+    "f1": 1.0
+  },
+  {
+    "id": "5ac2a277554299657fa28ff3",
+    "row": 3,
+    "parsed": true,
+    "em": 1,
+    "f1": 1.0
+  },
+  {
+    "id": "5a8fbfcd5542997ba9cb3316",
+    "row": 3,
+    "parsed": true,
+    "em": 1,
+    "f1": 1.0
+  },
+  {
+    "id": "5ac54f8d5542993e66e822f5",
+    "row": 3,
+    "parsed": true,
+    "em": 0,
+    "f1": 0.5
+  },
+  {
+    "id": "5ae684fe5542991bbc97610e",
+    "row": 3,
+    "parsed": true,
+    "em": 0,
+    "f1": 0.08
+  },
+  {
+    "id": "5ae09ec055429924de1b7116",
+    "row": 4,
+    "parsed": true,
+    "em": 1,
+    "f1": 1.0
+  },
+  {
+    "id": "5a8d50fb55429941ae14dfa2",
+    "row": 4,
+    "parsed": true,
+    "em": 0,
+    "f1": 0.5
+  },
+  {
+    "id": "5ae61351554299546bf83066",
+    "row": 4,
+    "parsed": true,
+    "em": 0,
+    "f1": 0.0
+  },
+  {
+    "id": "5a800ca555429969796c1bac",
+    "row": 4,
+    "parsed": true,
+    "em": 1,
+    "f1": 1.0
+  },
+  {
+    "id": "5a7e4af3554299495941998c",
+    "row": 4,
+    "parsed": true,
+    "em": 1,
+    "f1": 1.0
+  },
+  {
+    "id": "5ab2342a5542993be8fa98c3",
+    "row": 4,
+    "parsed": true,
+    "em": 1,
+    "f1": 1.0
+  },
+  {
+    "id": "5adce22c5542990d50227d51",
+    "row": 4,
+    "parsed": true,
+    "em": 1,
+    "f1": 1.0
+  },
+  {
+    "id": "5abd001d5542993a06baf9f2",
+    "row": 4,
+    "parsed": true,
+    "em": 0,
+    "f1": 0.8888888888888888
+  },
+  {
+    "id": "5a73b2cb55429908901be31a",
+    "row": 5,
+    "parsed": true,
+    "em": 1,
+    "f1": 1.0
+  },
+  {
+    "id": "5ab1dcab5542993be8fa985e",
+    "row": 5,
+    "parsed": true,
+    "em": 0,
+    "f1": 0.0
+  },
+  {
+    "id": "5ab72b5855429928e1fe3828",
+    "row": 5,
+    "parsed": true,
+    "em": 1,
+    "f1": 1.0
+  },
+  {
+    "id": "5a817f6655429938b6142349",
+    "row": 5,
+    "parsed": true,
+    "em": 1,
+    "f1": 1.0
+  },
+  {
+    "id": "5a734a205542992359bc32e2",
+    "row": 5,
+    "parsed": true,
+    "em": 1,
+    "f1": 1.0
+  },
+  {
+    "id": "5a8b231055429949d91db4c9",
+    "row": 5,
+    "parsed": true,
+    "em": 1,
+    "f1": 1.0
+  },
+  {
+    "id": "5a8bc1565542996e8ac88a0c",
+    "row": 5,
+    "parsed": true,
+    "em": 0,
+    "f1": 0.8333333333333334
+  },
+  {
+    "id": "5ae8295955429952e35eaa6d",
+    "row": 5,
+    "parsed": true,
+    "em": 0,
+    "f1": 0.0
+  },
+  {
+    "id": "5a81dbfc55429903bc27b9f2",
+    "row": 6,
+    "parsed": true,
+    "em": 0,
+    "f1": 0.5714285714285714
+  },
+  {
+    "id": "5abd0b685542996583600501",
+    "row": 6,
+    "parsed": true,
+    "em": 0,
+    "f1": 0.4
+  },
+  {
+    "id": "5a7bbcd65542997c3ec97268",
+    "row": 6,
+    "parsed": true,
+    "em": 0,
+    "f1": 0.5
+  },
+  {
+    "id": "5ab8372255429919ba4e226b",
+    "row": 6,
+    "parsed": true,
+    "em": 1,
+    "f1": 1.0
+  },
+  {
+    "id": "5a7a05485542990198eaf04c",
+    "row": 6,
+    "parsed": true,
+    "em": 1,
+    "f1": 1.0
+  },
+  {
+    "id": "5ab729335542993667793f5a",
+    "row": 6,
+    "parsed": true,
+    "em": 0,
+    "f1": 0.0
+  },
+  {
+    "id": "5a8315c055429966c78a6b2d",
+    "row": 6,
+    "parsed": true,
+    "em": 0,
+    "f1": 0.4
+  },
+  {
+    "id": "5a82c51055429966c78a6a8d",
+    "row": 6,
+    "parsed": true,
+    "em": 0,
+    "f1": 0.9230769230769231
+  },
+  {
+    "id": "5aba7cfe554299232ef4a2fd",
+    "row": 7,
+    "parsed": true,
+    "em": 0,
+    "f1": 0.5
+  },
+  {
+    "id": "5ae400ab5542995dadf242be",
+    "row": 7,
+    "parsed": true,
+    "em": 1,
+    "f1": 1.0
+  },
+  {
+    "id": "5a90843c5542995651fb517e",
+    "row": 7,
+    "parsed": true,
+    "em": 1,
+    "f1": 1.0
+  },
+  {
+    "id": "5a89810655429946c8d6e929",
+    "row": 7,
+    "parsed": true,
+    "em": 0,
+    "f1": 0.0
+  },
+  {
+    "id": "5ab878ba55429916710eb06c",
+    "row": 7,
+    "parsed": true,
+    "em": 1,
+    "f1": 1.0
+  },
+  {
+    "id": "5a7b88b45542997c3ec97201",
+    "row": 7,
+    "parsed": true,
+    "em": 1,
+    "f1": 1.0
+  },
+  {
+    "id": "5ab7f1315542991d322237d1",
+    "row": 7,
+    "parsed": true,
+    "em": 1,
+    "f1": 1.0
+  },
+  {
+    "id": "5a75447b55429974ef308cbf",
+    "row": 7,
+    "parsed": true,
+    "em": 0,
+    "f1": 0.0
+  }
+]

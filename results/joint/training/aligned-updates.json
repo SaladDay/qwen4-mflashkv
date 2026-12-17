@@ -1,0 +1,207 @@
+{
+  "align224": {
+    "run": "aligned",
+    "step": 224,
+    "mode": "residual",
+    "sha256": "1d6fc57394f8e8442c72fb86e70e32cd670d8df1b6a9a5f9860e9ef760b1862e",
+    "changed": 82434386,
+    "new_tensors": 0,
+    "changed_key_rows": 0,
+    "tensors": {
+      "block_inject_weight": {
+        "tensors": 80,
+        "entries": 2621440,
+        "changed": 706316,
+        "relative_l2": 0.0004746050392753575
+      },
+      "hc_norm": {
+        "tensors": 80,
+        "entries": 655360,
+        "changed": 337984,
+        "relative_l2": 0.002801565175786007
+      },
+      "input_mix_weight_down": {
+        "tensors": 80,
+        "entries": 167772160,
+        "changed": 42630846,
+        "relative_l2": 0.0006675139994203106
+      },
+      "input_mix_weight_up": {
+        "tensors": 80,
+        "entries": 167772160,
+        "changed": 29549905,
+        "relative_l2": 0.0003436071428266531
+      },
+      "index_qk_proj": {
+        "tensors": 10,
+        "entries": 10485760,
+        "changed": 9209335,
+        "relative_l2": 0.012369410170780996
+      }
+    }
+  },
+  "align448": {
+    "run": "aligned",
+    "step": 448,
+    "mode": "residual",
+    "sha256": "858809de71ea82115b081b69a191acb5e8995fedc7311d0d9ff13a56284f7030",
+    "changed": 98413679,
+    "new_tensors": 0,
+    "changed_key_rows": 0,
+    "tensors": {
+      "block_inject_weight": {
+        "tensors": 80,
+        "entries": 2621440,
+        "changed": 822850,
+        "relative_l2": 0.0006206061948854342
+      },
+      "hc_norm": {
+        "tensors": 80,
+        "entries": 655360,
+        "changed": 385270,
+        "relative_l2": 0.0035513775746661273
+      },
+      "input_mix_weight_down": {
+        "tensors": 80,
+        "entries": 167772160,
+        "changed": 51233877,
+        "relative_l2": 0.0008985096419872025
+      },
+      "input_mix_weight_up": {
+        "tensors": 80,
+        "entries": 167772160,
+        "changed": 36376777,
+        "relative_l2": 0.00047374268844526253
+      },
+      "index_qk_proj": {
+        "tensors": 10,
+        "entries": 10485760,
+        "changed": 9594905,
+        "relative_l2": 0.018548580811455627
+      }
+    }
+  },
+  "align672": {
+    "run": "aligned",
+    "step": 672,
+    "mode": "residual",
+    "sha256": "8838b6df86fae5c827050755c8e476776d42c991d8a732e48d4b8e52855bce6b",
+    "changed": 102504852,
+    "new_tensors": 0,
+    "changed_key_rows": 0,
+    "tensors": {
+      "block_inject_weight": {
+        "tensors": 80,
+        "entries": 2621440,
+        "changed": 854464,
+        "relative_l2": 0.0006679466091219971
+      },
+      "hc_norm": {
+        "tensors": 80,
+        "entries": 655360,
+        "changed": 395992,
+        "relative_l2": 0.0037561095794166133
+      },
+      "input_mix_weight_down": {
+        "tensors": 80,
+        "entries": 167772160,
+        "changed": 53432099,
+        "relative_l2": 0.0009629717546242132
+      },
+      "input_mix_weight_up": {
+        "tensors": 80,
+        "entries": 167772160,
+        "changed": 38124456,
+        "relative_l2": 0.0005096921698814959
+      },
+      "index_qk_proj": {
+        "tensors": 10,
+        "entries": 10485760,
+        "changed": 9697841,
+        "relative_l2": 0.021346627005454106
+      }
+    }
+  },
+  "align": {
+    "run": "aligned",
+    "step": 896,
+    "mode": "residual",
+    "sha256": "da7ed1bea5f2d908a36fcece304072fd5d2ef949629e3127948745a8dfdb06d0",
+    "changed": 103094484,
+    "new_tensors": 0,
+    "changed_key_rows": 0,
+    "tensors": {
+      "block_inject_weight": {
+        "tensors": 80,
+        "entries": 2621440,
+        "changed": 859003,
+        "relative_l2": 0.0006756537660777639
+      },
+      "hc_norm": {
+        "tensors": 80,
+        "entries": 655360,
+        "changed": 397313,
+        "relative_l2": 0.0037883722102581884
+      },
+      "input_mix_weight_down": {
+        "tensors": 80,
+        "entries": 167772160,
+        "changed": 53736004,
+        "relative_l2": 0.0009725568998300645
+      },
+      "input_mix_weight_up": {
+        "tensors": 80,
+        "entries": 167772160,
+        "changed": 38372325,
+        "relative_l2": 0.0005150466197342755
+      },
+      "index_qk_proj": {
+        "tensors": 10,
+        "entries": 10485760,
+        "changed": 9729839,
+        "relative_l2": 0.02238063362509778
+      }
+    }
+  },
+  "alignpilot": {
+    "run": "pilot-aligned",
+    "step": 4,
+    "mode": "residual",
+    "sha256": "b21aea0889e793baeddc60516fde9a56d1d28f0bb3ab241d2f0439cd1e6f69c7",
+    "changed": 1124218,
+    "new_tensors": 0,
+    "changed_key_rows": 0,
+    "tensors": {
+      "block_inject_weight": {
+        "tensors": 80,
+        "entries": 2621440,
+        "changed": 9577,
+        "relative_l2": 4.5248378960372625e-07
+      },
+      "hc_norm": {
+        "tensors": 80,
+        "entries": 655360,
+        "changed": 4773,
+        "relative_l2": 2.9502530822538344e-06
+      },
+      "input_mix_weight_down": {
+        "tensors": 80,
+        "entries": 167772160,
+        "changed": 552599,
+        "relative_l2": 5.864480928487048e-07
+      },
+      "input_mix_weight_up": {
+        "tensors": 80,
+        "entries": 167772160,
+        "changed": 354745,
+        "relative_l2": 2.881444070161658e-07
+      },
+      "index_qk_proj": {
+        "tensors": 10,
+        "entries": 10485760,
+        "changed": 202524,
+        "relative_l2": 7.5205900413183e-06
+      }
+    }
+  }
+}

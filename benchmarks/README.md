@@ -2,6 +2,8 @@
 
 Use the [pinned runtime](../runtime/README.md). Run from the repository root with `MODEL`, `WORK` and `GPU` exported. All paths passed to Python inside the container use `/work` for `$WORK`. Give each run a new `RESULT` filename. The training corpus and teacher tensors are unnecessary for inference.
 
+The [early index guide](#early-page-selection) uses this same environment and input set.
+
 ## First run
 
 Start with one GPU and the original GovReport test split. The first run compiles kernels and may take several minutes. The input consists of disjoint report excerpts and an instruction to write a briefing. Reasoning is off.
@@ -71,7 +73,7 @@ print(tok.decode(row["output_ids"][:row["stop"]], skip_special_tokens=True))
 '
 ```
 
-For an SSD-backed run, use the storage command above with `--matrix 32x1 --max-reqs 1 --prompt-dir /work/custom`. For a million-token document, set `n = 1048064` and use `--matrix 1024x1` with the default 15 GiB build. Use a fresh output path. Detach the target before decoding the output file.
+To use the early selector on the GPU, append `--early-index 1 --adaptation /bench/cache/qwen4-early.safetensors` to the Python inference command. For an SSD-backed run, replace `--mode offload_m3_v2` in the storage command above with `--mode offload_native --early-index 1 --adaptation /bench/cache/qwen4-early.safetensors` and use `--matrix 32x1 --max-reqs 1 --prompt-dir /work/custom`. For a million-token document, set `n = 1048064` and use `--matrix 1024x1` with the default 15 GiB build. Use a fresh output path. Detach the target before decoding the output file.
 
 ## Prepare the remaining inputs
 
@@ -140,7 +142,7 @@ Matrix specifications are **input Ki tokens × requests**. The 1M case uses 1,04
 
 For the GPU-only matrices replace `offload_m3_v2` with `hbm`, drop the bonus and slot arguments and detach the target. Use `--mem-fraction-static .92` on the GPU-only `tiny16` and `tinyb1` replays to leave room for 8K prefill. For the previous-query control use `offload_prev` with the same bonus and slots. It prefetches the block IDs saved at the preceding step. `offload_m0_v2` with zero bonus waits for the current query, fetching exactly its native selection.
 
-The new predictor averages its rotated FP8 estimate with the previous token's rotated index query before scanning the compressed index. The first step has a zero prior. At the target layer the real query ranks only pages available after the outstanding read. No second fetch is issued. To reproduce prediction alone, apply [prediction-only.patch](prediction-only.patch) in a separate clean copy of the release. This removes the previous-query contribution and keeps the trained weights and current-query reselection. To run the original residual head, set `ADAPTER=/bench/cache/lookahead_adapters_m3.pt` with the standard runner.
+The L−3 predictor averages its rotated FP8 estimate with the previous token's rotated index query before scanning the compressed index. The first step has a zero prior. At the target layer the real query ranks only pages available after the outstanding read. No second fetch is issued. To reproduce prediction alone, apply [prediction-only.patch](prediction-only.patch) in a separate clean copy of the release. This removes the previous-query contribution and keeps the trained weights and current-query reselection. To run the original residual head, set `ADAPTER=/bench/cache/lookahead_adapters_m3.pt` with the standard runner.
 
 ### What counts as throughput
 
@@ -161,7 +163,7 @@ For 1M, use `holdout-8`, `--batch 8 --context 1048064 --hbm-slots 622592`. For t
 
 For 120 GiB use the 125 GiB build. Set the inputs to `/work/wide/holdout-48` or `/work/wide/holdout-12` and match the context, batch, chunk and slot counts of `wide120` or `wide12`, respectively. Keep the same settings for the corresponding current-query reference.
 
-For approximate modes the runner also records the native QSA selector conditioned on the current hidden state. It writes `<result>.attention-0.csv` and reconstructs attention using the stored FP8 keys at steps 17, 32, …, 242, for all ten layers. **History mass** excludes the page containing the current token, **total mass** includes it, and **core recall** measures the 32 historical pages with the most attention probability. These refer to native sparse QSA, not dense attention over every token. Instrumentation runs separately from throughput.
+For the L−3 and previous-query modes the runner also records the native QSA selector conditioned on the current hidden state. It writes `<result>.attention-0.csv` and reconstructs attention using the stored FP8 keys at steps 17, 32, …, 242, for all ten layers. **History mass** excludes the page containing the current token, **total mass** includes it, and **core recall** measures the 32 historical pages with the most attention probability. These refer to native sparse QSA, not dense attention over every token. Instrumentation runs separately from throughput.
 
 For generation use `/work/qa` as the prompt directory for the large batch or GPU-only command. Score the saved generation after detaching the target. Use the original, untrimmed JSON from the run.
 
@@ -174,7 +176,7 @@ Each request asks eight HotpotQA validation questions. We include their source a
 
 ## Isolate the prefetch window
 
-Build a second library in a temporary directory with the [timing control](late-read.patch). The planner still runs at L−3. Only read submission moves to immediately before consumption.
+Build a second library in a temporary directory with the [timing control](late-read.patch). The planner still runs at the chosen early position. Only read submission moves to immediately before consumption.
 
 ```bash
 late=$(mktemp -d)
@@ -207,3 +209,76 @@ done
 ```
 
 We measure 400 read windows at steps 51–90, from GPU issue through completion. Coverage is the intersection with the union of all other graph kernels except the storage issue, finish and completion kernels. This measures concurrent GPU work. It does not directly measure device latency or time saved. The separate comparison of step durations uses steps 101–255 after profiling stops.
+
+## Early page selection
+
+Use the same prepared inputs, chunk sizes, GPU pools and builds as in [Large batches](#large-batches). The `offload_native` mode ranks pages once. Set `--early-index 1` for the released L−1 schedule. Set it to `0` for a matched control that selects at attention, or `2` for the earlier architecture experiment. The released gains were trained for L−1 and can also be tested at L. Omit `--adaptation` to use the original weights.
+
+### Single-card run
+
+Use Bash. Attach only a [dedicated scratch target](../runtime/README.md#attach-one-disposable-partition) and set `LOCAL_LIB` to the corresponding build. For the 8 × 32K check above, use the default 15 GiB build. For the run below use the 85 GiB build.
+
+```bash
+export LOCAL_LIB="$PWD/build/libmflashkv_qwen4_local_2228224.so"
+early=(--mode offload_native --early-index 1 --adaptation /bench/cache/qwen4-early.safetensors)
+RESULT=nat256.json bash runtime/run.sh python3 -B -u scripts/bench_fullcard_sglang.py \
+  "${early[@]}" --matrix 256x32 --max-reqs 32 --prompt-dir /work/normal/32 \
+  --host-input --prefill-chunk 8192 --mem-fraction-static .94 \
+  --fp8-linear /work/linear.safetensors --hbm-slots 917504 --residency-bonus .15
+```
+
+The rows `nat256`, `nat1m`, `natwide120` and `natwide12` match the settings for `ratelearn256`, `ratelearn1m`, `wide120` and `wide12`. Names beginning with `natshort` use the corresponding `tiny` settings. For the no-bonus ablation, set `--residency-bonus 0`. The bonus affects which pages are selected for decode. It never changes the prefill selector.
+
+For a release smoke test, run the 8 × 32K check with the same `early` arguments. To compare a saved trace with deferred submission, follow [the timing control](#isolate-the-prefetch-window) with `"${early[@]}"` in place of `--mode offload_m3_v2` in **both** runs. The planner and model remain unchanged between the two runs.
+
+### Time complete answers
+
+Use the 85 GiB build. The clock starts with the prepared prompts in memory and ends when all requests complete or reach the 2,048-token limit. It includes prefill, cache setup, generation and stop checks. It excludes tokenization, loading, compilation and CUDA Graph capture. Finished rows retain their slots but contribute no further output tokens. There is no replacement traffic. For the L−3 baseline, use `--mode offload_m3_v2` in place of `"${early[@]}"`.
+
+```bash
+RESULT=finishnative.json bash runtime/run.sh python3 -B -u benchmarks/complete.py \
+  "${early[@]}" --bonus .15 --inputs /work/normal/32 --context 262144 \
+  --batch 32 --fraction .94 --hbm-slots 917504 --fp8-linear /work/linear.safetensors
+```
+
+After [stopping the storage target](../runtime/README.md#attach-one-disposable-partition), time the same prompts in the same order on that GPU with the original model.
+
+```bash
+unset SHARED_PARTITION LOCAL_LIB
+RESULT=finishhbm.json bash runtime/run.sh python3 -B -u benchmarks/complete.py \
+  --mode hbm --inputs /work/normal/32 --context 262144 --batch 32 --wave 3 \
+  --fraction .932 --fp8-linear /work/linear.safetensors
+```
+
+### Compare decisions across models
+
+For the two SSD runs below, reattach the scratch target, select the 85 GiB build and restore the `early` array from the single-card example. The same-batch reference reads Qwen4's original selection on demand. Both models consume identical token histories. For 1M replace the input directory with `/work/normal/holdout-8`, and use `--context 1048064 --batch 8 --hbm-slots 622592`. Use new filenames. The no-bonus control uses `--bonus 0` with the same L−1 weights. To isolate the weight update, keep `--early-index 1 --bonus .15` and omit `--adaptation`.
+
+```bash
+probe=(--inputs /work/normal/holdout-32 --context 262144 --batch 32 --chunk 8192
+       --hbm-slots 917504 --fp8-linear /work/linear.safetensors --pages)
+RESULT=refnat256.json bash runtime/run.sh python3 -B -u benchmarks/quality.py \
+  --mode offload_m0_v2 --bonus 0 "${probe[@]}"
+RESULT=pplshift256.json bash runtime/run.sh python3 -B -u benchmarks/quality.py \
+  "${early[@]}" --bonus .15 "${probe[@]}"
+```
+
+Each run saves a JSON result and a `.pages.npz` file with the selected page IDs. Only the original model supplies attention probabilities. Stop the target and compare the two replays. The script checks the prompt and continuation hashes, precision, pool, chunk size and causal page bounds.
+
+```bash
+unset SHARED_PARTITION LOCAL_LIB
+GPU=cpu bash runtime/run.sh python3 -B benchmarks/paired_pages.py \
+  /work/refnat256.json /work/pplshift256.json /work/pplshift256.csv
+```
+
+For generated QA, replace the prompt directory in the single-card command with `/work/qa`, keeping the matching matrix, slots and build. Use [the same scoring command](#accuracy) as for the original model. Answer parsing uses the private raw generation before the output token IDs are removed from the published data.
+
+### Recompute the published tables
+
+This step needs only Python 3.11 or newer and a fresh output directory. It reads both reports so the same inputs, references and accounting apply to each system. Run it with an ordinary CPU, without Docker or a storage target.
+
+```bash
+python3 benchmarks/summarize.py results/native /path/to/new-tables --baseline results/lookahead
+python3 training/report.py --manifest results/lookahead/training/manifest.jsonl \
+  --folder results/native/index/test --split test --out /path/to/new-index.csv
+```

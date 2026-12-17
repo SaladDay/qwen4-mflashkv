@@ -23,6 +23,22 @@ def score(head, old, d):
     return {name: metrics(d, ids) for name, ids in result.items()}
 
 
+def summarize(r, layer, d, records):
+    name = r["name"]
+    limits = torch.tensor([4096, 16384, 65536, 131072, 262144, 524288, 900000])
+    groups = torch.bucketize(d["pos"], limits, right=True)
+    values = torch.stack([torch.stack(list(result.values())) for result in records.values()]).cpu()
+    if not torch.isfinite(values).all():
+        raise ValueError(name)
+    for idx in groups.unique().tolist():
+        take = groups == idx
+        rec = dict(name=name, layer=layer, task=r["task"], n=int(take.sum()),
+                   position_floor=0 if not idx else int(limits[idx-1]))
+        for i, (key, result) in enumerate(records.items()):
+            rec[key] = dict(zip(result, values[i, :, take].mean(1).tolist(), strict=True))
+        yield rec
+
+
 @torch.no_grad()
 def evaluate(args):
     torch.set_num_threads(2)
@@ -39,7 +55,6 @@ def evaluate(args):
     head.load_state_dict(weights)
     head.eval().bfloat16().cuda()
     rows = [json.loads(s) for s in args.manifest.read_text().splitlines()]
-    limits = torch.tensor([4096, 16384, 65536, 131072, 262144, 524288, 900000])
     with args.out.open("x") as out:
         for r in rows:
             if r["split"] != args.split:
@@ -50,17 +65,8 @@ def evaluate(args):
             if stored != r:
                 raise ValueError(f"Stale data for {name}")
             d = load_file(folder / f"{layer}.safetensors")
-            groups = torch.bucketize(d["pos"], limits, right=True)
             records = score(head, old, {k: x.cuda() for k, x in d.items()})
-            values = torch.stack([torch.stack(list(result.values())) for result in records.values()]).cpu()
-            if not torch.isfinite(values).all():
-                raise ValueError(name)
-            for idx in groups.unique().tolist():
-                take = groups == idx
-                rec = dict(name=name, layer=layer, task=r["task"], n=int(take.sum()),
-                           position_floor=0 if not idx else int(limits[idx-1]))
-                for i, (key, result) in enumerate(records.items()):
-                    rec[key] = dict(zip(result, values[i, :, take].mean(1).tolist(), strict=True))
+            for rec in summarize(r, layer, d, records):
                 print(json.dumps(rec, separators=(",", ":")), file=out)
     print("Evaluated", layer, args.split, flush=True)
 

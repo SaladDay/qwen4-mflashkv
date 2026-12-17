@@ -6,3 +6,21 @@ provided under the Apache License 2.0 included here. The handoff extracts
 the sparse paged QSA kernel at 4dccc37c68803818aa5b4bc2a765532fbe58d5a7,
 uses local header and JIT source paths, and exposes the callable through
 bridge.py for the measured FlashInfer 0.7.4 image.
+
+Qwen4 adaptation
+
+cache/qwen4-early.safetensors contains modified residual normalization gains
+from Qwen/Qwen4-35B-A3B, as distributed in RadixArk/Qwen4-35B-A3B-NVFP4.
+The 80 vectors were updated by Qwen4-MFlashKV training at a one-layer lead.
+These model weights are provided under the Apache License 2.0 in this directory.
+Base model and quantization credits remain with their original contributors.
+https://huggingface.co/Qwen/Qwen4-35B-A3B
+https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4
+
+In v0.2.0, Distill, Replay, Response, Recovery and Online each modify the
+attention input mixers and query rows of the existing index projections in
+the ten QSA layers. The six earlier variants modify the attention and MoE
+residual mixers in all 40 decoder layers. Shared variants also update the original index query rows. Independent
+variants add ten lookahead heads.
+The release includes its own Apache License 2.0, attribution and SHA256 hashes.
+https://github.com/SaladDay/qwen4-mflashkv/releases/tag/v0.2.0

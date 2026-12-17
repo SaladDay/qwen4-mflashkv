@@ -1,0 +1,17 @@
+{
+  "model": "residual",
+  "sha256": "2ad852a07eab47af1819feb8d896db0ede84109d2646dc646a5e73ae2d2c8202",
+  "mode": "offload_m3_v2",
+  "materialized": false,
+  "responses": 101,
+  "unique_inputs": 90,
+  "batches": 44,
+  "max_tokens": 65519,
+  "checked": 90,
+  "correct": 90,
+  "disconnected": 1,
+  "pages_read": 985,
+  "seconds": 66.44006036990322,
+  "ssd_ngram": false,
+  "bonus": 0.15
+}

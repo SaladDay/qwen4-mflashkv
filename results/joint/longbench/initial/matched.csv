@@ -1,0 +1,4 @@
+model,reference,cohort,questions,original,candidate,wins,losses,delta_pp,low95,high95
+initial,mapped_original,All,503,268,266,23,25,-0.3976143141153081,-2.982107355864811,2.3856858846918487
+initial,mapped_original,Over pool,73,38,38,6,6,0.0,-9.58904109589041,9.58904109589041
+initial,mapped_original,Excluding question matches,501,267,265,23,25,-0.39920159680638717,-3.1936127744510974,2.3952095808383236

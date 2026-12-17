@@ -1,0 +1,28 @@
+{
+  "distill": {
+    "run": "distill",
+    "step": 145,
+    "mode": "residual",
+    "sha256": "f909474bc55082389e52db4900c78ee3526ac092cfcda32a333666e0e2b5957f",
+    "bytes": 68160040,
+    "initialization": "85078a319c7c248f3ecb5a3f841649832dc8254824edde0fd4c779f2f2f97eef",
+    "changed": 10998413,
+    "changed_query": 8838404,
+    "changed_mixer": 2160009,
+    "new_tensors": 0,
+    "changed_key_rows": 0
+  },
+  "replay": {
+    "run": "replay",
+    "step": 145,
+    "mode": "residual",
+    "sha256": "e02898146978a446d7fe81dab33fec0bd0e4f962125a92587404b5493b9564c2",
+    "bytes": 68160040,
+    "initialization": "85078a319c7c248f3ecb5a3f841649832dc8254824edde0fd4c779f2f2f97eef",
+    "changed": 11116772,
+    "changed_query": 8837672,
+    "changed_mixer": 2279100,
+    "new_tensors": 0,
+    "changed_key_rows": 0
+  }
+}

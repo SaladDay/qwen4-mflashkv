@@ -145,7 +145,7 @@ class Teacher(PageWindow):
 
 
 @torch.inference_mode()
-def capture(args):
+def capture(args, teacher_type=Teacher):
     torch.set_num_threads(3)
     rows = [json.loads(s) for s in args.manifest.read_text().splitlines()]
     limit = max(r["length"] for r in rows)
@@ -153,7 +153,7 @@ def capture(args):
     conf = SimpleNamespace(mode="teacher", matrix=True, host_input=True,
                            ssd_ngram=False, fp8_linear=args.fp8_linear)
     runner, *_ = bench.load_runner(conf, .92, limit + 320, 1, min(1048576, limit+1024), [])
-    teacher = Teacher(runner, limit, args.chunk)
+    teacher = teacher_type(runner, limit, args.chunk)
     for row in rows:
         start = time.monotonic()
         name = row["name"]
@@ -169,6 +169,7 @@ def capture(args):
         bench.chunked_prefill_req(runner, 0, tokens.tolist(), args.chunk, max_new=1)
         teacher.save(args.out / name)
         print("CAPTURED", name, len(teacher.pos), round(time.monotonic()-start, 2), flush=True)
+    return teacher
 
 
 if __name__ == "__main__":

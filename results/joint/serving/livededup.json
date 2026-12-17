@@ -1,0 +1,17 @@
+{
+  "model": "widen",
+  "sha256": "c7a0042649eda57ab1350b3e96bc34b1bc60d49f55ff4c9de83c4a8dc250df16",
+  "mode": "offload_m3_v2",
+  "materialized": false,
+  "responses": 101,
+  "unique_inputs": 90,
+  "batches": 44,
+  "max_tokens": 65519,
+  "checked": 90,
+  "correct": 90,
+  "disconnected": 1,
+  "pages_read": 5855,
+  "seconds": 68.12918982400151,
+  "ssd_ngram": true,
+  "bonus": 0.0
+}

@@ -16,9 +16,17 @@ def check(ok, where):
         raise ValueError(f"Inconsistent records in {where}")
 
 
-def runs(folder):
-    return {f.stem: json.loads(f.read_text()) for f in sorted(folder.glob("*.json"))
-            if not f.name.endswith(".scores.json")}
+def runs(folders, *, allow_mapped=False):
+    data = {}
+    for folder in folders:
+        for f in sorted(folder.glob("*.json")):
+            if not f.name.endswith(".scores.json"):
+                check(f.stem not in data, f)
+                data[f.stem] = (folder, json.loads(f.read_text()))
+    stores = {r.get("transport") for _, r in data.values()}
+    check(stores <= {None} or (allow_mapped and stores == {"mapped_host"}),
+          "Mapped pages require a separate quality or QA table")
+    return data
 
 
 def write(path, records):
@@ -38,9 +46,9 @@ def reads(stats, n):
     return sum(s["misses"] for s in stats) / (256 * n)
 
 
-def decode(folder):
+def decode(folders):
     prompts = {}
-    for name, data in runs(folder).items():
+    for name, (folder, data) in runs(folders).items():
         info, cells = data["info"], data["cells"]
         check(data["complete"] and cells, name)
         batches = [cells] if "wave" in info else [[c] for c in cells]
@@ -84,13 +92,14 @@ def paired(deltas, transform):
     return transform(fmean(deltas)), boot[249], boot[9749]
 
 
-def quality(folder):
-    data = runs(folder)
+def quality(folders, controls=None):
+    data = runs(folders, allow_mapped=True)
     references = {}
-    for name, run in data.items():
-        if run["mode"] in ("hbm", "offload_m0_v2"):
+    for name, (folder, run) in data.items():
+        original = run["mode"] in ("hbm", "offload_m0_v2") and not (run.get("early_index") or run.get("adaptation_sha256"))
+        if (name in controls if controls else original):
             references.setdefault((run["context"], run["batch"]), []).append(name)
-    for name, run in data.items():
+    for name, (folder, run) in data.items():
         rows = run["rows"]
         n, bs = run["context"], run["batch"]
         check(len(rows) == bs and len({r["sha256"] for r in rows}) == bs, name)
@@ -99,29 +108,42 @@ def quality(folder):
         ppl = math.exp(fmean(nll))
         check(math.isclose(run["ppl"], ppl), name)
         metrics = dict.fromkeys(("recall", "core32", "history_mass", "total_mass"))
-        if run["mode"] in ("offload_m3_v2", "offload_prev"):
+        if not controls and run["mode"] in ("offload_m3_v2", "offload_prev", "offload_native"):
             with (folder / f"{name}.csv").open() as f:
                 values = list(csv.DictReader(f))
             expect = {(l, b, s) for l in range(3, 40, 4) for b in range(bs) for s in range(17, 256, 15)}
             check(len(values) == len(expect) and
                   {(int(r["layer"]), int(r["row"]), int(r["step"])) for r in values} == expect, name)
             for key in metrics:
-                metrics[key] = fmean(float(r[key]) for r in values)
+                vals = [float(r[key]) for r in values]
+                check(all(-.002 <= v <= 1.002 for v in vals), name)
+                metrics[key] = fmean(vals)
         for ref in references[n, bs]:
-            targets = data[ref]["rows"]
+            targets = data[ref][1]["rows"]
             for a, b in zip(rows, targets, strict=True):
                 check(all(a[k] == b[k] for k in ("sha256", "target_sha256")), (name, ref))
             delta = [a - fmean(b["nll"]) for a, b in zip(nll, targets, strict=True)]
             change, lo, hi = paired(delta, lambda x: 100 * math.expm1(x))
+            # A cross-model attention replay is tied to a single teacher run.
+            observed = metrics
+            if (folder / f"{name}.pages.npz").exists() and not (data[ref][0] / f"{ref}.pages.npz").exists():
+                observed = dict.fromkeys(metrics)
+            volume = reads(run["stats"], 255 * len(run["stats"]))
+            # Mapped reads exercise page selection without a storage device.
+            traffic = (dict(mapped_pages_per_step=volume * 256) if run.get("transport") == "mapped_host"
+                       else dict(read_mib_step=volume))
             yield dict(run=name, reference=ref, positions=255*bs, ppl=ppl,
-                       delta_pct=change, low95=lo, high95=hi, **metrics,
-                       read_mib_step=reads(run["stats"], 255))
+                       delta_pct=change, low95=lo, high95=hi, **observed, **traffic)
 
 
-def qa(folder):
+def development(folders):
+    return quality(folders, {"switchorig", "natdevgain", "natdevpure"})
+
+
+def qa(folders):
     controls = {}
     by_run = {}
-    for name, run in runs(folder).items():
+    for name, (folder, run) in runs(folders, allow_mapped=True).items():
         rows = [x for c in run["cells"] for x in c["rows"]]
         prompts = [(r["sha256"], r["questions"]) for r in rows]
         scores = json.loads((folder / f"{name}.scores.json").read_text())
@@ -139,9 +161,9 @@ def qa(folder):
                    f1_delta_pp=change, low95=lo, high95=hi)
 
 
-def overlap(folder):
+def overlap(folders):
     prompts = {}
-    for name, data in runs(folder).items():
+    for name, (folder, data) in runs(folders).items():
         a, b = data["profiled"], data["timed"]
         ids = data["prompts"], data["target_sha256"]
         check(prompts.setdefault(data["context"], ids) == ids, name)
@@ -151,12 +173,45 @@ def overlap(folder):
                    mean_ms=fmean(b["times_ms"]), timed_tps=data["batch"] * 1000 / fmean(b["times_ms"]))
 
 
+def completion(folders):
+    inputs = None
+    for name, (_, run) in runs(folders).items():
+        rows, waves = run["rows"], run["waves"]
+        bs, cap = run["batch"], run["cap"]
+        ids = [r["sha256"] for r in rows]
+        spec = (ids, cap, run["context"], run["chunk"], run["fp8_linear"])
+        if inputs is None:
+            inputs = spec
+        check(inputs == spec and len(rows) == len(set(ids)) == bs, name)
+        cursor = 0
+        for w in waves:
+            n = min(run["wave"], bs-cursor)
+            check(w["start"] == cursor and n == w["batch"] > 0, name)
+            part = rows[cursor:cursor+n]
+            check(all(0 <= x["tokens"] <= cap and x["stopped"] == (x["tokens"] < cap)
+                      for x in part), name)
+            check(max(r["tokens"]+int(r["stopped"]) for r in part) == w["steps"], name)
+            check(0 < w["prefill_s"] + w["setup_s"] <= w["wall_s"], name)
+            cursor += n
+        check(cursor == bs and 0 < sum(w["wall_s"] for w in waves) <= run["wall_s"], name)
+        useful = sum(r["tokens"] for r in rows)
+        yield dict(run=name, requests=bs, context=run["context"], batches=len(waves),
+                   stopped=sum(r["stopped"] for r in rows), generated=useful,
+                   prefill_prepare_s=sum(w["prefill_s"]+w["setup_s"] for w in waves),
+                   wall_s=run["wall_s"], tokens_per_wall_second=useful/run["wall_s"])
+
+
 if __name__ == "__main__":
     p = argparse.ArgumentParser()
     p.add_argument("results", type=Path)
     p.add_argument("out", type=Path)
+    p.add_argument("--baseline", type=Path, help="Include measurements from an earlier release")
     args = p.parse_args()
     check((args.results / "quality").is_dir(), args.results)
     args.out.mkdir()
-    for table in (decode, quality, qa, overlap):
-        write(args.out / f"{table.__name__}.csv", table(args.results / table.__name__))
+    roots = [args.results]
+    if args.baseline:
+        check((args.baseline / "quality").is_dir(), args.baseline)
+        roots.insert(0, args.baseline)
+    for table in (decode, quality, qa, overlap, completion, development):
+        write(args.out / f"{table.__name__}.csv", table([root / table.__name__ for root in roots]))
