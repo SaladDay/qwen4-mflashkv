@@ -28,6 +28,8 @@ def rate(k):
 
 
 def budget(row):
+    if "slots" in row:
+        return row["slots"]
     # Equal shares of the measured 128-, 32- and 8-request layer pools.
     n = row["prefix"]
     if n <= 65536:
@@ -74,8 +76,13 @@ def example(model, args, row):
     return model.load_window(folder, args.inputs, row)
 
 
+def predict(model, data, row, frozen):
+    guide = model.unrestricted(data, frozen) if frozen else None
+    return model(data, budget(row), guide=guide)
+
+
 @torch.no_grad()
-def validate(model, args, rows, step):
+def validate(model, args, rows, step, frozen):
     results = []
     for row in rows:
         data = example(model, args, row)
@@ -97,7 +104,7 @@ def validate(model, args, rows, step):
                     prediction_cos=prediction,
                 ),
             )
-        rec = inspect(model(data, budget(row)), row, step)
+        rec = inspect(predict(model, data, row, frozen), row, step)
         del data
         emit("DEV", rec)
         results.append(rec)
@@ -132,9 +139,14 @@ def run(a):
     torch.manual_seed(SEED)
     seed_hash = fingerprint(a.refine) if a.refine else None
     rollout = a.objective in ("distill", "replay")
-    response = rollout or a.objective == "response"
+    guided = a.objective in ("index", "mixer")
+    response = rollout or guided or a.objective == "response"
     continuation = a.refine is not None and not response
-    if rollout:
+    if guided:
+        from turns import training_plan
+
+        train = training_plan(a.manifest, a.inputs)
+    elif rollout:
         train = list(map(json.loads, (a.inputs / "train.jsonl").read_text().splitlines()))
         names = [r["name"] for r in train]
         if not names or len(set(names)) != len(names) or not set(names) <= {r["name"] for r in rollout_prompts(a.manifest)}:
@@ -154,14 +166,22 @@ def run(a):
             a.shared = meta.get("shared")
     if response and (a.shared != "residual" or a.full):
         raise ValueError("Response training uses only the shared residual indexer and its attention mixer")
-    model = Joint(a.model, a.heads or a.refine, a.full, "response" if rollout else a.objective, a.shared)
+    model = Joint(a.model, a.heads or a.refine, a.full, "response" if response else a.objective, a.shared)
+    frozen = {k: p.detach().clone() for k, p in model.trainable.items()} if guided else None
     if a.refine:
         model.restore(a.refine)
     groups = defaultdict(list)
-    live = list(model.trainable.values())
-    masters = []
+    live, masters = [], []
+    clip = defaultdict(list)
     for name, x in model.trainable.items():
+        index = name.endswith("indexer.index_qk_proj.weight")
+        if a.objective == "index" and not index:
+            x.requires_grad_(False)
+            continue
+        live.append(x)
         master = x.detach().float()
+        # A spike in one branch must not scale the other branch's update.
+        clip["index" if guided and index else "model"].append(master)
         groups[(rate(name), x.device)].append(master)
         masters.append(master)
     opt = torch.optim.AdamW(
@@ -180,22 +200,25 @@ def run(a):
             seed=SEED,
             full=a.full,
             objective=a.objective,
-            manifest=sha256(a.manifest.read_bytes()).hexdigest(),
+            manifest=fingerprint(a.manifest),
+            plan=fingerprint(a.inputs / "train.jsonl") if guided else None,
             shared=a.shared,
             refine=seed_hash,
             heads=sha256(a.heads.read_bytes()).hexdigest() if a.heads else None,
         ),
     )
     language_weight = dict(distill=0.0, replay=0.5, response=0.5).get(a.objective, 0.10)
-    validate(model, a, dev, 0)
+    validate(model, a, dev, 0, frozen)
     start = time.monotonic()
     for step, row in enumerate(train, 1):
         data = example(model, a, row)
         model.zero_grad(set_to_none=True)
         opt.zero_grad(set_to_none=True)
-        out = model(data, budget(row))
+        out = predict(model, data, row, frozen)
         kl, ce, _, rank, *_ = out
-        if continuation:
+        if guided:
+            loss = kl + rank
+        elif continuation:
             loss = kl + 0.30 * ce + 0.03 * rank
         else:
             loss = kl + language_weight * ce + 0.1 * rank
@@ -203,7 +226,9 @@ def run(a):
         del loss
         for master, x in zip(masters, live, strict=True):
             master.grad = x.grad.float()
-        grad = float(torch.nn.utils.clip_grad_norm_(masters, 1.0, error_if_nonfinite=True))
+        norms = {k: float(torch.nn.utils.clip_grad_norm_(v, 1.0, error_if_nonfinite=True))
+                 for k, v in clip.items()}
+        grad = math.hypot(*norms.values())
         scale = min(step / 16, 1.0) * (0.55 + 0.45 * math.cos(math.pi * step / len(train)))
         for g in opt.param_groups:
             g["lr"] = g["peak"] * scale * (0.4 if continuation else 1.0)
@@ -212,11 +237,13 @@ def run(a):
             for master, x in zip(masters, live, strict=True):
                 x.copy_(master)
         rec = inspect(out, row, step)
+        if guided:
+            rec["grad_norms"] = norms
         del out, data, kl, ce, rank
         emit("TRAIN", dict(**rec, scale=scale, grad=grad, seconds=round(time.monotonic() - start, 2)))
-        if step == len(train) or step % (448 if continuation else 224) == 0:
+        if step == len(train) or (not guided and step % (448 if continuation else 224) == 0):
             model.export(a.out / f"step{step}.safetensors")
-            validate(model, a, dev, step)
+            validate(model, a, dev, step, frozen)
     print("COMPLETE", len(train), flush=True)
 
 
@@ -234,14 +261,16 @@ if __name__ == "__main__":
     p.add_argument("--wait", type=int, default=0)
     p.add_argument(
         "--objective",
-        choices=("joint", "isolated", "relative", "response", "distill", "replay"),
+        choices=("joint", "isolated", "relative", "response", "distill", "replay", "index", "mixer"),
         default="joint",
-        help="Use distill (KL) or replay (KL plus token CE) with prepared rollouts",
+        help="Use index or mixer with turns.py, distill or replay with prepared rollouts",
     )
     a = p.parse_args()
     if a.refine and not a.full and a.objective != "response":
         p.error("Refinement updates the full mixer set")
-    if a.objective in ("distill", "replay"):
+    if a.objective in ("index", "mixer"):
+        limit = len((a.inputs / "train.jsonl").read_text().splitlines())
+    elif a.objective in ("distill", "replay"):
         limit = len(rollout_prompts(a.manifest))
     else:
         limit = 448 if a.objective == "response" else (1792 if a.refine else 896)

@@ -13,9 +13,9 @@ from safetensors.torch import load_file, save_file
 from backbone import BF, FP8, TextModel, q4
 from examples import WINDOW
 from lookahead import load_heads
-from measure import metrics
+from measure import metrics, present
 from train import alignment
-from replay import rounded, fuse, schedule, utility
+from replay import rounded, fuse, schedule, utility, full_selection, routing_loss
 
 LAYERS = tuple(range(3, 40, 4))
 
@@ -43,29 +43,62 @@ class State:
         pass
 
 
-def gather(q, current, history, pages, offset):
-    """Gather a constant 512 pages and the visible tail, preserving gradients on new KV."""
-    t = len(pages)
+def page_data(current, history, pages, offset):
+    """Gather the selected pages plus the causal tail. New KV keeps its gradients."""
+    t, width = pages.shape
     slots = torch.arange(offset, offset + t, device=pages.device)
     page = torch.cat((pages, (len(history) + slots[:, None] // 4)), 1)
     flat = page.flatten()
     raw = history.index_select(0, flat.clamp_max(len(history) - 1)).view(FP8).to(BF)
     online = (flat >= len(history)).nonzero().flatten()
     raw.index_copy_(0, online, current.index_select(0, flat[online] - len(history)))
-    k, v = raw.view(t, 2052, 2, 2, 256).transpose(1, 3).unbind(2)
-    valid = torch.arange(2052, device=pages.device)[None] < 2048 + (slots[:, None] + 1) % 4
+    k, v = raw.view(t, -1, 2, 2, 256).transpose(1, 3).unbind(2)
+    valid = torch.arange(4 * (width + 1), device=pages.device)[None] < 4 * width + (slots[:, None] + 1) % 4
+    return k, v, valid
+
+
+def gather(q, current, history, pages, offset):
+    t = len(pages)
+    k, v, valid = page_data(current, history, pages, offset)
     return F.scaled_dot_product_attention(
         q.view(t, 2, 8, 256), k, v, attn_mask=valid[:, None, None]
     ).reshape(1, t, 4096)
 
 
-def attend(attn, a, rope, past, pages):
+@torch.no_grad()
+def union_target(reference, history, plan):
+    """Measure main attention on all counterfactual candidates, including the student's new pages."""
+    pages, q, kv = reference
+    # A newly sealed page is a late candidate even if neither list retained it.
+    step = torch.arange(len(plan), device=plan.device)
+    options = torch.cat((plan, (len(history) + step[:, None] // 4)), dim=1)
+    extra = ~present(options, pages)
+    extra[:, -1] &= step % 4 == 3
+    ids = torch.cat((pages, options), 1)
+    valid = torch.cat((torch.ones_like(pages, dtype=torch.bool), extra), 1)
+    parts = []
+    for j in range(0, len(ids), 32):
+        rows = slice(j, j + 32)
+        k, _, mask = page_data(kv, history, ids[rows], j)
+        mask[:, :-4] &= valid[rows].repeat_interleave(4, dim=1)
+        logits = q[0, rows].float().reshape(-1, 2, 8, 256) @ k.float().transpose(-1, -2) / 16
+        prob = logits.masked_fill_(~mask[:, None, None], -torch.inf).softmax(-1).mean((1, 2))
+        parts.append(prob[:, :-4].reshape(len(prob), -1, 4).sum(2))
+    return ids, torch.cat(parts), valid
+
+
+def project(attn, a, rope):
     t = a.shape[1]
     q, gate = attn.q_proj(a).view(1, t, 16, 512).chunk(2, -1)
     k = attn.k_norm(attn.k_proj(a).view(1, t, 2, 256))
     q, k = q4.apply_rotary_pos_emb(attn.q_norm(q), k, *rope, unsqueeze_dim=2)
     v = attn.v_proj(a).view_as(k)
     kv = rounded(torch.stack((k, v), 2).view(-1, 4, 2, 2, 256))
+    return q, gate, kv
+
+
+def attend(attn, past, pages, q, gate, kv):
+    t = q.shape[1]
     # Partition the temporary gather only. Every query can see all prior pages.
     y = torch.cat(
         [
@@ -87,10 +120,10 @@ def attend(attn, a, rope, past, pages):
 
 
 def index(idx, a, rope, sample):
-    raw = idx.index_qk_proj(a[0])
+    raw = idx.index_qk_proj(a[0].detach())
     q = idx.q_layernorm(raw[:, :512].view(1, -1, 4, 128))
     q = q4.apply_rotary_pos_emb(q, cos=rope[0], sin=rope[1], unsqueeze_dim=2)[0]
-    k = idx.k_layernorm(raw[:, 512:].view(-1, 4, 128).float().mean(1).to(BF))
+    k = idx.k_layernorm(raw[:, 512:].detach().view(-1, 4, 128).float().mean(1).to(BF))
     k = q4.apply_rotary_pos_emb(k[None, None], cos=rope[0][:, ::4], sin=rope[1][:, ::4])[0, 0]
     keys = torch.cat((sample["keys"].view(FP8).to(BF), rounded(k)))
     return q, keys
@@ -152,13 +185,22 @@ class Joint(TextModel):
             with torch.cuda.device(self.devs[i]):
                 samples[i] = load_file(folder / f"{i}.safetensors", device=str(self.devs[i]))
         end = p + row.get("window", WINDOW)
-        if row.get("edge") == "end" and tokens[end] != 248046:
+        labels = slice(row.get("skip", 0), row.get("until", end - p))
+        if not 0 <= labels.start < labels.stop <= end - p:
+            raise ValueError("Invalid continuation bounds")
+        if row.get("edge") == "end" and tokens[p + labels.stop] != 248046:
             raise ValueError("Missing assistant end-of-turn label")
         ids = torch.tensor(tokens[p - 2 : end + 1], dtype=torch.long)
-        return states, samples, ids, p, row.get("skip", 0)
+        return states, samples, ids, p, labels
 
-    def forward(self, batch, budget, reference=False):
-        states, samples, ids, p, skip = batch
+    @torch.no_grad()
+    def unrestricted(self, batch, original):
+        """Replay the same prefix with frozen weights and the full late selection."""
+        return torch.func.functional_call(self, original, (batch, None))
+
+    def forward(self, batch, budget, reference=False, guide=None):
+        states, samples, ids, p, labels = batch
+        full = {}
         tokens = ids[2:-1][None].to(self.devs[0])
         h = F.embedding(tokens, self.embed).repeat(1, 1, 4)
         ro = self.rope(h, torch.arange(p, p + tokens.shape[1], device=h.device)[None, None])
@@ -178,7 +220,8 @@ class Joint(TextModel):
                     rope = tuple(x.to(dev) for x in ro)
                     idx = layer.self_attn.indexer
                     sample = samples[i]
-                    with torch.no_grad():
+                    main = project(layer.self_attn, a, rope)
+                    with torch.set_grad_enabled(guide is not None and torch.is_grad_enabled()):
                         q, keys = index(idx, a, rope, sample)
                     early = tap.to(dev)
                     if self.shared == "residual":
@@ -195,7 +238,10 @@ class Joint(TextModel):
                     pred = q4.apply_rotary_pos_emb(pred, cos=rope[0], sin=rope[1], unsqueeze_dim=2)[0]
                     target = sample["q"].view(FP8).float()
                     similarity = F.cosine_similarity(pred.float(), target, dim=-1).mean()
-                    if reference:
+                    if budget is None:
+                        pages = full_selection(q, keys, sample["pos"])
+                        full[i] = (pages, main[0], main[2])
+                    elif reference:
                         pages = sample["pages"].long()
                         stats.append(
                             torch.stack(
@@ -208,8 +254,16 @@ class Joint(TextModel):
                         )
                     else:
                         mix = fuse(pred, q)
-                        pages, plan, cutoff, needed, reads = schedule(mix, q, keys, sample, budget)
-                        if self.objective in ("relative", "response"):
+                        # The old recipes used 0.1 in raw units. New runs match serving's scaled floor.
+                        floor = 0.1 * 128**0.5 if guide is not None else 0.1
+                        pages, plan, cutoff, needed, reads = schedule(mix, q, keys, sample, budget, floor=floor)
+                        if guide is not None:
+                            candidates = union_target(guide[1][i], sample["kv"], plan)
+                            loss = checkpoint(
+                                routing_loss, mix, q, keys, *candidates, sample["pos"] // 4, labels,
+                                use_reentrant=False, preserve_rng_state=False,
+                            )
+                        elif self.objective in ("relative", "response"):
                             candidates = torch.cat((sample["pages"].long(), plan), 1)
                             loss = alignment(
                                 mix if self.objective == "response" else pred.float(),
@@ -221,7 +275,7 @@ class Joint(TextModel):
                             )
                         else:
                             loss = utility(mix, keys, sample, plan, cutoff, needed, reads)
-                        aux.append(1.0 - similarity + loss)
+                        aux.append(loss if guide is not None else 1.0 - similarity + loss)
                         with torch.no_grad():
                             m = metrics(sample, pages, local_current=False)
                             stats.append(
@@ -235,7 +289,7 @@ class Joint(TextModel):
                                     ]
                                 )
                             )
-                    y = attend(layer.self_attn, a, rope, sample["kv"], pages)
+                    y = attend(layer.self_attn, sample["kv"], pages, *main)
                 h = h + (y.unsqueeze(-2) * g.unsqueeze(-1)).flatten(-2)
                 if self.shared == "residual" and i % 4 == 0:
                     residual = h
@@ -245,7 +299,9 @@ class Joint(TextModel):
                 y = checkpoint(layer.mlp, x, use_reentrant=False, preserve_rng_state=False)
                 h = h + (y.unsqueeze(-2) * g.unsqueeze(-1)).flatten(-2)
         mixed = self.mixer(h)[0]
-        t = states["output"].to(h.device)
+        if budget is None:
+            return mixed, full
+        t = guide[0] if guide is not None else states["output"].to(h.device)
         targets = ids[3:].to(h.device)
         with torch.no_grad():
             cosine = F.cosine_similarity(mixed.float(), t.float(), dim=-1).mean()
@@ -258,6 +314,7 @@ class Joint(TextModel):
             kl = F.kl_div(logits.log_softmax(1), teacher.softmax(1), reduction="sum")
             return torch.stack((kl, nll, base))
 
+        mixed, t, targets = mixed[labels], t[labels], targets[labels]
         terms = [
             checkpoint(
                 losses,
@@ -267,9 +324,9 @@ class Joint(TextModel):
                 use_reentrant=False,
                 preserve_rng_state=False,
             )
-            for j in range(skip, len(targets), WINDOW)
+            for j in range(0, len(targets), WINDOW)
         ]
-        kl, ce, ref = torch.stack(terms).sum(0) / (len(targets) - skip)
+        kl, ce, ref = torch.stack(terms).sum(0) / len(targets)
         stats = torch.stack([x.to(h.device) for x in stats])
         rank = torch.stack([x.to(h.device) for x in aux]).mean() if aux else 0.0
         return kl, ce, ref, rank, cosine, stats

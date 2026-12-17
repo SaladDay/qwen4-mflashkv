@@ -185,6 +185,53 @@ def rollout_prompts(path):
     return sorted(result, key=lambda r: -r["spans"][0][0])
 
 
+def tool_prompts(manifest):
+    """Start a fresh assistant turn inside a solved training trace, before its reasoning."""
+    rng = random.Random(SEED + 2)
+    rows = [r for r in map(json.loads, Path(manifest).read_text().splitlines()) if r["split"] == "train"]
+    rng.shuffle(rows)
+    result = []
+    for task, count in (("swe", 224), ("search", 128)):
+        groups = set()
+        for r in rows:
+            if r["task"] != task or r["group"] in groups:
+                continue
+            starts = [a for a, _, role in r["spans"] if role == "asst/think" and 4096 <= a <= 131072 - 6144]
+            if not starts:
+                continue
+            result.append(dict(r, prompt=rng.choice(starts)))
+            groups.add(r["group"])
+            if len(groups) == count:
+                break
+        if len(groups) != count:
+            raise ValueError(f"Missing training groups for {task}")
+    return sorted(result, key=lambda r: -r["prompt"])
+
+
+def checked_rollouts(prompts, inputs, outputs):
+    import numpy as np
+
+    records = [json.loads(line) for p in outputs for line in p.read_text().splitlines()]
+    results = {r["name"]: r for r in records}
+    if len(records) != len(prompts) or set(results) != {r["name"] for r in prompts}:
+        raise ValueError("Expected one rollout per training prompt")
+    for item in prompts:
+        name = item["name"]
+        r = results[name]
+        with np.load(inputs / (name + ".npz"), allow_pickle=False) as f:
+            source = f["tokens"]
+        n = item.get("prompt", item["spans"][0][0])
+        ids = r["output_ids"]
+        content = np.asarray(ids, dtype="<i4")
+        if (sha256(source.tobytes()).hexdigest() != item["sha256"]
+                or sha256(source[:n].tobytes()).hexdigest() != r["sha256"]
+                or sha256(content.tobytes()).hexdigest() != r["output_sha256"]
+                or n != r["length"] or len(ids) + int(r["stop"] is not None) > (6144 if "prompt" in item else 8192)
+                or any(t in (248044, 248046) or not 0 <= t < 248320 for t in ids)):
+            raise ValueError(f"Invalid rollout for {name}")
+        yield item, source, n, ids, r["stop"]
+
+
 def curate_rollouts(manifest, inputs, outputs, dest):
     """Rebuild the training inputs with actual greedy completions. No evaluation IDs."""
     import shutil
@@ -192,29 +239,13 @@ def curate_rollouts(manifest, inputs, outputs, dest):
     import numpy as np
     from fluency import repetition
 
-    records = [json.loads(line) for p in outputs for line in p.read_text().splitlines()]
-    results = {r["name"]: r for r in records}
-    prompts = rollout_prompts(manifest)
-    if len(records) != len(prompts) or set(results) != {r["name"] for r in prompts}:
-        raise ValueError("Expected one rollout per training prompt")
     rows = []
     window = 512
     interior = False
-    for item in prompts:
+    for item, source, n, ids, stop in checked_rollouts(rollout_prompts(manifest), inputs, outputs):
         name = item["name"]
-        r = results[name]
-        with np.load(inputs / (name + ".npz"), allow_pickle=False) as f:
-            source = f["tokens"]
-        n = item["spans"][0][0]
-        ids = r["output_ids"]
-        content = np.asarray(ids, dtype="<i4")
-        if (sha256(source.tobytes()).hexdigest() != item["sha256"]
-                or sha256(source[:n].tobytes()).hexdigest() != r["sha256"]
-                or sha256(content.tobytes()).hexdigest() != r["output_sha256"]
-                or n != r["length"] or len(ids) > 8192 or any(t in (248044, 248046) or not 0 <= t < 248320 for t in ids)):
-            raise ValueError(f"Invalid rollout for {name}")
         stats = repetition(ids)
-        if r["stop"] != 248046 or len(ids) < window or stats["period"] or stats["duplicate"] > .05 * stats["spans"]:
+        if stop != 248046 or len(ids) < window or stats["period"] or stats["duplicate"] > .05 * stats["spans"]:
             continue
         end = n + len(ids)
         if end % 4 == 0:
@@ -224,7 +255,7 @@ def curate_rollouts(manifest, inputs, outputs, dest):
             interior = not interior
         if 0 < p % 8192 < 9:
             continue
-        tokens = np.concatenate((source[:n], np.asarray([*ids, r["stop"]], dtype=source.dtype)))
+        tokens = np.concatenate((source[:n], np.asarray([*ids, stop], dtype=source.dtype)))
         np.savez(dest / (name + ".npz"), tokens=tokens)
         rows.append(dict(name=name, split="train", task=item["task"], span="asst/content", prefix=p,
                          edge=edge, window=window, skip=max(0, n - p - 1), source_hash=sha256(tokens.tobytes()).hexdigest()))

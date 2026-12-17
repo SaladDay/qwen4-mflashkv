@@ -27,7 +27,7 @@ def scores(q, keys):
 
 
 @torch.no_grad()
-def schedule(mix, real, keys, sample, budget):
+def schedule(mix, real, keys, sample, budget, *, floor=0.1):
     """A request's share of a layer's cache, warmed by the final 512 prefix decisions."""
     steps, n = len(mix), len(keys)
     device = keys.device
@@ -47,7 +47,7 @@ def schedule(mix, real, keys, sample, budget):
     pages = sample["pages"].long()
     proposal = scores(mix, keys)
     proposal.masked_fill_(torch.arange(n, device=device)[None] >= past[:, None], 0.0)
-    bonus = 0.15 * (proposal.sum(1) / past).clamp_min(0.1)
+    bonus = 0.15 * (proposal.sum(1) / past).clamp_min(floor)
     proposal.masked_fill_(torch.arange(n, device=device)[None] >= past[:, None], -torch.inf)
     current = F.pad(scores(rounded(real.float()), keys), (0, 1), value=-torch.inf)
     stamps = torch.arange(capacity, 0, -1, device=device)
@@ -90,3 +90,30 @@ def utility(mix, keys, sample, plan, cutoff, needed, reads):
     miss_loss = (F.softplus(0.25 - pos) * weight).sum() / weight.sum().clamp_min(1.0)
     read_loss = (F.softplus(0.25 + neg) * useless).sum() / useless.sum().clamp_min(1)
     return miss_loss + 0.25 * read_loss
+
+
+@torch.no_grad()
+def full_selection(q, keys, pos):
+    """The unchanged late query can rank all pages sealed through this token."""
+    logits = scores(rounded(q.float()), keys)
+    valid = torch.arange(len(keys), device=q.device)[None] < (pos[:, None] + 1) // 4
+    return logits.masked_fill_(~valid, -torch.inf).topk(512).indices
+
+
+def routing_loss(mix, late, keys, pages, mass, valid, past, labels):
+    """Distill both uses of Q. Weight a row by the probability the teacher gives visible pages."""
+    x = torch.cat((mix, rounded(late.float())), dim=1)
+    k = keys[pages].float()
+    logits = torch.bmm(x, k.transpose(1, 2)).view(len(x), 2, 4, -1).relu().sum(2) / math.sqrt(128)
+
+    def divergence(pred, mask):
+        weight = mass * mask
+        ref = F.normalize(weight, p=1, dim=1)
+        logp = pred.masked_fill(~mask, -torch.inf).log_softmax(1).masked_fill(~mask, 0)
+        return F.kl_div(logp, ref, reduction="none").sum(1) * weight.sum(1)
+
+    early = valid & (pages < past[:, None])
+    # Prior-step Q isn't captured at the very first step of a window.
+    lookahead = divergence(logits[:, 0], early)[max(1, labels.start):labels.stop]
+    rerank = divergence(logits[:, 1], valid)[labels]
+    return 0.5 * (lookahead.mean() + rerank.mean())
