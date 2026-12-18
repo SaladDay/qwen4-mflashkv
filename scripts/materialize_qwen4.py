@@ -64,7 +64,7 @@ def materialize(base, checkpoint, output):
         change = ("attention mixers and index queries in ten layers" if scope == "qsa"
                   else "attention and MoE residual mixers in all 40 layers")
         (side / "NOTICE").write_text(
-            f"Qwen4-MFlashKV. Modified {change}.\n"
+            f"Qwen4-MFlashKV. Loaded replacement tensors for {change}.\n"
             f"{method}\n"
             "Base: RadixArk/Qwen4-35B-A3B-NVFP4. See LICENSE in the model directory.\n"
             f"Joint checkpoint SHA256: {digest}\n"

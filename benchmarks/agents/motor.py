@@ -1,5 +1,6 @@
 """Single-worker greedy completion with the quality-test page store."""
 import json
+import os
 import sys
 from types import SimpleNamespace
 
@@ -9,6 +10,7 @@ from sglang.srt.function_call.qwen4_detector import Qwen4Detector
 from sglang.srt.parser.reasoning_parser import ReasoningParser
 import bench_fullcard_sglang as bench
 from fluency import repetition
+from scores import ARMS
 from text_generation import load, generate
 
 
@@ -31,14 +33,17 @@ def parse_reply(raw, tools):
 
 @torch.inference_mode()
 def serve(arm):
-    if arm not in ("original", "distill") or not hasattr(bench.load_mflash_cg_lib(), "mflash_cg_test_pages"):
+    if arm not in ARMS or not hasattr(bench.load_mflash_cg_lib(), "mflash_cg_test_pages"):
         raise ValueError("Use the quality-test build and a supported arm")
-    tuned = arm == "distill"
+    early = arm != "original"
+    if arm == "native":
+        os.environ["MFLASHKV_ADAPTER_PATH"] = "native:residual"
+    adaptation = None if arm in ("native", "original") else f"/work/{arm}.safetensors"
     args = SimpleNamespace(
         batch=1, context=131072, chunk=8192, max_new=6144, fraction=.94,
         fp8_linear="/work/linear.safetensors", early_index=None, hbm_slots=26214,
-        mode="offload_m3_v2" if tuned else "offload_m0_v2",
-        adaptation="/work/distill.safetensors" if tuned else None, bonus=.15 if tuned else 0.,
+        mode="offload_m3_v2" if early else "offload_m0_v2",
+        adaptation=adaptation, bonus=.15 if early else 0.,
     )
     runner, tokenizer, ctrl = load(args, 1, [1])
     try:

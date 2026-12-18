@@ -12,7 +12,7 @@ test "$#" -gt 0
 device=()
 if [[ "$1" == --agent ]]; then
   # Paired quality tests use a mapped store. Never attach an NVMe target.
-  [[ $# == 2 && "$2" =~ ^(original|distill)$ && -z "${SHARED_PARTITION:-}" && "$gpu" != cpu ]]
+  [[ $# == 2 && "$2" =~ ^(original|native|distill|index|mixer)$ && -z "${SHARED_PARTITION:-}" && "$gpu" != cpu ]] || exit 1
   test -f "$work/pages.so"
   image=$(cat "$root/benchmarks/agents/image.txt")
   device+=(-i --user "$(id -u):$(id -g)" --cap-drop ALL --security-opt no-new-privileges

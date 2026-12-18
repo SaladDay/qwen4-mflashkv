@@ -101,7 +101,7 @@ def full_selection(q, keys, pos):
 
 
 def routing_loss(mix, late, keys, pages, mass, valid, past, labels):
-    """Distill both uses of Q. Weight a row by the probability the teacher gives visible pages."""
+    """Distill Q on completed candidates, including teacher pages missing from the cache."""
     x = torch.cat((mix, rounded(late.float())), dim=1)
     k = keys[pages].float()
     logits = torch.bmm(x, k.transpose(1, 2)).view(len(x), 2, 4, -1).relu().sum(2) / math.sqrt(128)

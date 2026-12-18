@@ -57,17 +57,17 @@ On shutdown the worker closes admission, completes accepted batches and releases
 > [!CAUTION]
 > Stop the first worker. Local SSD runs overwrite raw blocks. Follow the [disposable partition procedure](README.md#attach-one-disposable-partition) before starting this worker. Do not share its partition or GPU with other processes.
 
-Use the same `args` and [install the Distill weights](README.md#install-the-jointly-trained-model) alongside the original base. The GPU pool holds 256 MiB of KV. A batch that needs more will fetch pages from the SSD. The worker captures all batch sizes through the configured maximum. Changing the limit or context requires a restart.
+Use the same `args` and [install the Index weights](README.md#index-checkpoints) alongside the original base. The GPU pool holds 256 MiB of KV. A batch that needs more will fetch pages from the SSD. The worker captures all batch sizes through the configured maximum. Changing the limit or context requires a restart.
 
 ```bash
 export LOCAL_LIB="$PWD/build/libmflashkv_qwen4_local.so"
 unset ADAPTER
 bash runtime/run.sh python3 -B -u scripts/serve.py \
   --mode offload_m3_v2 --bonus .15 --hbm-slots 65536 "${args[@]}" \
-  --adaptation /work/distill.safetensors
+  --adaptation /work/index.safetensors
 ```
 
-For the **Native** control, keep the original base, set `ADAPTER=native:residual` and omit `--adaptation`. For [Aligned](README.md#earlier-aligned-checkpoint), keep `ADAPTER` unset and use `--adaptation /work/joint.safetensors` with `--bonus 0` or `--bonus .075`. The [earlier worker](../results/joint/README.md#serving) used Shared with `--adaptation /work/shared.safetensors --bonus .15`. Supply each option once.
+For [Distill](README.md#distill-and-native-controls), replace the update path with `/work/distill.safetensors`. For the **Native** control, keep the original base, set `ADAPTER=native:residual` and omit `--adaptation`. For [Aligned](README.md#earlier-aligned-checkpoint), keep `ADAPTER` unset and use `--adaptation /work/joint.safetensors` with `--bonus 0` or `--bonus .075`. The [earlier worker](../results/joint/README.md#serving) used Shared with `--adaptation /work/shared.safetensors --bonus .15`. Supply each option once.
 
 To keep the original selector, start a fresh worker with the pinned base directory, `--mode offload_m0_v2` and no `--adaptation`. Unset `ADAPTER`. The current query can retrieve any page selected by the native sparse index. This waits for reads at attention. The worker still uses the FP8 linear file. This setting preserves the selection rule, without promising bitwise agreement with a different execution backend.
 

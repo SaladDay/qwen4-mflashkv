@@ -1,6 +1,6 @@
 # Reproduce the RTX 5090 runtime
 
-Use the pinned Qwen4 NVFP4 base and the [65 MiB Distill update](#install-the-jointly-trained-model). The [benchmark runner](../benchmarks/JOINT.md) replays fixed text batches. A [local worker](SERVE.md) accepts new requests at batch boundaries. Both run on one GPU. The [Native control](../benchmarks/JOINT.md#run-native-on-the-original-weights) uses the same runtime with the original weights.
+Use the pinned Qwen4 NVFP4 base and the [65 MiB Index update](#index-checkpoints). The [benchmark runner](../benchmarks/JOINT.md) replays fixed text batches. A [local worker](SERVE.md) accepts new requests at batch boundaries. Both run on one GPU. The [Native control](../benchmarks/JOINT.md#run-native-on-the-original-weights) uses the same runtime with the original weights.
 
 | Component | Measured configuration |
 |---|---|
@@ -37,6 +37,30 @@ Run the [GPU-only check](../benchmarks/README.md#first-run) before configuring a
 
 ## Install the jointly trained model
 
+### Index checkpoints
+
+**Index** is the recommended model. It updates the query rows of Qwen4's ten sparse indexers and keeps the keys and mixers unchanged. The [training comparison](../results/adaptation/README.md) uses the same page budget and early read rule for Index, Index + Mixer, Distill and Native. Each trained update is complete relative to the base. Apply one file only.
+
+```bash
+curl --fail --location --output "$WORK/index.safetensors" \
+  https://github.com/SaladDay/qwen4-mflashkv/releases/download/v0.3.0/qwen4-index.safetensors
+echo "df76e046e5f693fbac02a12783dfd8d4deded80e07896b4dc251bb7050a2b55d  $WORK/index.safetensors" | sha256sum -c
+```
+
+Keep `MODEL` pointed at the pinned base. Unset `ADAPTER` and use `--mode offload_m3_v2 --adaptation /work/index.safetensors`. Pass `--residency-bonus .15` for the matrix benchmark or `--bonus .15` for generation and quality. The bonus applies only to early reads. The [full model export](#write-a-complete-checkpoint) also accepts the same file.
+
+**Index + Mixer** additionally updates the attention input mixers in the same ten layers. To reproduce that ablation use `/work/mixer.safetensors` instead.
+
+```bash
+curl --fail --location --output "$WORK/mixer.safetensors" \
+  https://github.com/SaladDay/qwen4-mflashkv/releases/download/v0.3.0/qwen4-mixer.safetensors
+echo "c73feb89b37e13cc14e4338ab8302c9d3a153d7f54a4513a3a054233ba9c8772  $WORK/mixer.safetensors" | sha256sum -c
+```
+
+We [rebuilt both complete models](../results/adaptation/training/export.json) with the converter below. For each export we compared all 124,267 tensors in 11 shards byte for byte against the pinned base or its specified replacement. Only the intended ten queries and, for Index + Mixer, ten mixer matrices differ. Each checkpoint contains 43.64 GiB of tensor data.
+
+### Distill and Native controls
+
 **Distill** replaces the attention input mixers and index queries in Qwen4’s ten sparse attention layers. Each file contains all changes relative to the pinned base. Apply just one. [Training and generation checks](../results/joint/ONLINE.md)
 
 ```bash
@@ -45,7 +69,7 @@ curl --fail --location --output "$WORK/distill.safetensors" \
 echo "f909474bc55082389e52db4900c78ee3526ac092cfcda32a333666e0e2b5957f  $WORK/distill.safetensors" | sha256sum -c
 ```
 
-Keep `MODEL` pointed at the pinned base. Unset `ADAPTER` and pass `--mode offload_m3_v2 --adaptation /work/distill.safetensors` to the [benchmark](../benchmarks/JOINT.md). Use `--residency-bonus .15` for the matrix or `--bonus .15` for generation and quality. The bonus applies only to early reads. You can also [export a standalone directory](#write-a-complete-checkpoint).
+The v0.2.0 benchmark examples use `/work/distill.safetensors`. To run Index with the same settings, change the update path and use fresh output names.
 
 For **Native**, use the same settings and base with `ADAPTER=native:residual` and omit `--adaptation`. This control uses the original index weights at both L−3 and L. Set the bonus to zero for the no-bonus control.
 
@@ -63,10 +87,12 @@ echo "da7ed1bea5f2d908a36fcece304072fd5d2ef949629e3127948745a8dfdb06d0  $WORK/jo
 
 ### Available checkpoints
 
-The [asset manifest](../results/joint/models.json) lists the checkpoint hashes, trained parameter counts and model variants. Apply one file to the exact base. Each includes every change since the base, including any earlier fine-tuning.
+The [initial manifest](../results/joint/models.json) and [adaptation manifest](../results/adaptation/models.json) list the checkpoint hashes, trained parameter counts and model variants. Apply one file to the exact base. Each includes every change since the base, including any earlier fine-tuning.
 
 | File | Use | Additional parameters |
 | --- | --- | ---: |
+| [qwen4-index.safetensors](https://github.com/SaladDay/qwen4-mflashkv/releases/download/v0.3.0/qwen4-index.safetensors) | Index · native queries trained on teacher page probabilities | 0 |
+| [qwen4-mixer.safetensors](https://github.com/SaladDay/qwen4-mflashkv/releases/download/v0.3.0/qwen4-mixer.safetensors) | Index + Mixer · same objective plus next-token distillation into the backbone | 0 |
 | [qwen4-distill.safetensors](https://github.com/SaladDay/qwen4-mflashkv/releases/download/v0.2.0/qwen4-distill.safetensors) | Distill · teacher KL on generated answers | 0 |
 | [qwen4-replay.safetensors](https://github.com/SaladDay/qwen4-mflashkv/releases/download/v0.2.0/qwen4-replay.safetensors) | Replay · teacher KL and next-token loss on generated answers | 0 |
 | [qwen4-response.safetensors](https://github.com/SaladDay/qwen4-mflashkv/releases/download/v0.2.0/qwen4-response.safetensors) | Response · answer training from the original model | 0 |
@@ -89,16 +115,16 @@ Keep the exported `mflashkv/NOTICE` with the model. It identifies the joint upda
 
 The seven standalone PPL records under [export](../results/joint/export/) originally logged a null `adaptation_sha256` because no update file was passed. We filled that field from the corresponding export manifests. All measured values are unchanged.
 
-To obtain a standalone **Distill** directory, run the converter against the **original** base files, outside the SGLang config override. Allow 46 GiB of free space. The output path must be new. The script verifies each base shard and all tokenizer files against [model.sha256](model.sha256) before writing.
+To obtain a standalone **Index** directory, run the converter against the **original** base files, outside the SGLang config override. Allow 46 GiB of free space. The output path must be new. The script verifies each base shard and all tokenizer files against [model.sha256](model.sha256) before writing.
 
 ```bash
 docker run --rm --network none --read-only --user "$(id -u):$(id -g)" \
   -v "$PWD:/bench:ro" -v "$MODEL:/base:ro" -v "$WORK:/work" \
   --entrypoint python3 lmsysorg/sglang:v1.0.0-cu130 \
-  -B /bench/scripts/materialize_qwen4.py /base /work/distill.safetensors /work/Qwen4-MFlashKV
+  -B /bench/scripts/materialize_qwen4.py /base /work/index.safetensors /work/Qwen4-MFlashKV
 ```
 
-The new directory has all 11 shards, the original tensor names and shapes, the tokenizer, the base license and a modification notice. It works without the update file at runtime. Keep a durable copy of the resulting directory. [Tensor and inference checks](../results/joint/ONLINE.md#standalone-model-check)
+The new directory has all 11 shards, the original tensor names and shapes, the tokenizer, the base license and a modification notice. It works without the update file at runtime. Keep a durable copy of the resulting directory. [Index tensor audit](../results/adaptation/training/export.json) · [Distill inference checks](../results/joint/ONLINE.md#standalone-model-check)
 
 ```bash
 export MODEL="$WORK/Qwen4-MFlashKV"

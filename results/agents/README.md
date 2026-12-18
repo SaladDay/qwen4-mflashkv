@@ -1,14 +1,63 @@
 # Qwen4 as a coding and tool-use agent
 
-[Reproduce](../../benchmarks/AGENT-EVAL.md) · [SWE records](swe.jsonl) · [BFCL records](bfcl.jsonl) · [Tokenizer control](bfcl-tokenizer.jsonl) · [Model and system benchmarks](../joint/ONLINE.md)
+[Reproduce](../../benchmarks/AGENT-EVAL.md) · [SWE records](swe.jsonl) · [BFCL records](bfcl.jsonl) · [Tokenizer control](bfcl-tokenizer.jsonl) · [Model and system benchmarks](../adaptation/README.md)
 
-Original and Distill passed **69/100 and 63/100** respectively on the same coding issues. They passed **132/200 and 131/200** on BFCL multi-turn long context. Each model had one attempt per episode. These are paired comparisons on specific tasks and runtime versions. They do not establish a general ranking.
+**Index passed 73 of 100 selected coding tasks**, compared with 70 for Native, 69 for Original and Index + Mixer, and 63 for Distill. Requiring a successful explicit submission puts Original first at 36. The five BFCL scores span 129–132 out of 200. Each model had one attempt per episode. These are paired comparisons on specific tasks and runtime versions. They do not establish a general ranking.
 
-**Original** runs unmodified Qwen4 and reads the pages selected by the current index query. **Distill** changes 20 existing tensors, starts one read three layers early and then chooses among available pages. Both use NVFP4 experts, the same FP8 projections and a GPU pool of 26,214 pages per worker. We measure the change in the whole configuration. To isolate training, see the [matched-policy tests](../joint/ONLINE.md#task-accuracy-under-a-matched-policy).
+**Original** runs unmodified Qwen4 and reads the pages selected by the current index query. **Distill** changes 20 existing tensors, starts one read three layers early and then chooses among available pages. Both use NVFP4 experts, the same FP8 projections and a GPU pool of 26,214 pages per worker. We measure the change in the whole configuration. To isolate training, compare each fitted model with Native below.
 
-We fixed the checkpoint before running either agent suite. The [145 training windows](../joint/training/trajectory-plan.jsonl) used 68 GovReport, 44 Chinese Wikipedia and 33 HotpotQA examples. We did not tune on the agent runs. We cannot establish which examples Qwen4 saw during pretraining.
+In the first study we fixed the Distill checkpoint before running either agent suite. Its [145 training windows](../joint/training/trajectory-plan.jsonl) used 68 GovReport, 44 Chinese Wikipedia and 33 HotpotQA examples. The subsequent [experiment](../adaptation/PROTOCOL.md) used training-only coding and tool traces after observing aggregate failure modes. We did not use evaluation sessions for training. We cannot establish which examples Qwen4 saw during pretraining.
 
 The task runs used a CUDA page store backed by mapped host memory on machines separate from the performance tests. They exercise real model generation, tools and page selection. Only the [session replay](#one-model-call-per-coding-session-on-physical-nvme) measures NVMe.
+
+## Does adapting the native index help?
+
+We added Native, Index and Index + Mixer to the [original comparison](#did-the-coding-agent-fix-the-issue). These three and Distill share a read three layers early, a +0.15 residency bonus and one final selection from the available KV. **Native** uses the original weights. **Index** updates only the ten index queries. **Index + Mixer** also updates ten backbone mixers. The [two new fits](../../training/joint/ADAPTATION.md) saw the same 998 training windows. All five systems used the same selected tasks, prompts, tools, parser, budgets and grading procedure.
+
+### SWE-bench Verified subset
+
+| Model | Pass / 100 | Submitted + passed | Patch | Submitted | Call limit | Format exit | Calls | At cap | Text flags¹ | Tool cycles |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Original | 69 | 36 | 80 | 38 | 58 | 4 | 2,638 | 29 | 0 | 0 |
+| Native | 70 | 32 | 81 | 35 | 62 | 3 | 2,684 | 29 | 0 | 0 |
+| Distill | 63 | 32 | 74 | 38 | 55 | 7 | 2,615 | 33 | 2 | 0 |
+| Index | 73 | 34 | 85 | 41 | 55 | 4 | 2,659 | 28 | 0 | 0 |
+| Index + Mixer | 69 | 26 | 81 | 29 | 69 | 2 | 2,753 | 29 | 0 | 0 |
+
+Index passed the most issues under our selected-test protocol. The difference came from **whether the agent left a patch**. On four issues Index passed while Native left an empty diff. The reverse happened once. When both produced patches, each passed three issues the other missed. Against Distill the corresponding counts were 12 to two and three to three. Training data, budget and objective all changed between Distill and Index.
+
+Requiring an explicit submission changes the ranking. Original submitted 36 passing fixes and Index 34. Of the other 39 Index passes, 36 reached the call limit and three ended after repeated format errors. All 43 unsubmitted passes for Index + Mixer reached the call limit. We grade the final working tree even for those sessions. These percentages are specific to our local tests.
+
+We rechecked the passing patches against every file replaced by grading. As in the Distill trial, one Index patch on `django__django-14011` touched a test path. We reran grading with only the production change in `basehttp.py` and it passed. All five models left an empty diff on `sympy__sympy-23413`. Index hit the output limit on 12 of 30 calls there, including the last three. A generation failure can escape every exact-cycle detector.
+
+The two new variants triggered no exact tool or long-text cycles in coding sessions. Native and Index both triggered the short-token check on `django__django-15863` with a run of zero digits in reasoning. Both left passing patches. Native submitted its fix and Index reached the call limit.
+
+### BFCL multi-turn long context
+
+| Model | Pass / 200 | Step limit | Over context | Calls | Tools | Malformed | At cap | Text flags¹ | Tool cycles |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Original | 132 | 0 | 2 | 2,238 | 1,875 | 4 | 3 | 2 | 0 |
+| Native | 129 | 0 | 0 | 2,261 | 1,836 | 2 | 2 | 0 | 0 |
+| Distill | 131 | 0 | 0 | 2,254 | 1,805 | 2 | 1 | 0 | 0 |
+| Index | 130 | 0 | 1 | 2,255 | 1,803 | 8 | 5 | 2 | 1 |
+| Index + Mixer | 130 | 0 | 1 | 2,238 | 1,747 | 3 | 1 | 1 | 1 |
+
+Index and Index + Mixer tied on total passes but disagreed on 22 episodes. Both exceeded the input ceiling in episode 118. Index repeated a long passage in episode 187 and hit the output cap. It also repeated a passage in episode 195 and recovered. Index + Mixer exhausted a response with repeated reasoning in episode 9 and failed. The two tool-cycle flags came from three identical actions and results across the first two calls, followed by more actions. Index failed episode 43 and Index + Mixer passed episode 40.
+
+¹ Sessions with at least one long exact text cycle in a model call. We check token and tool cycles separately.
+
+### Paired differences
+
+| Compared with Native | SWE gains / losses | p | BFCL gains / losses | p |
+| --- | ---: | ---: | ---: | ---: |
+| Original | 6 / 7 | 1.000 | 17 / 14 | 0.720 |
+| Distill | 7 / 14 | 0.189 | 9 / 7 | 0.804 |
+| Index | 7 / 4 | 0.549 | 10 / 9 | 1.000 |
+| Index + Mixer | 7 / 8 | 1.000 | 10 / 9 | 1.000 |
+
+Gains and losses count tasks where only one model passed. The two-sided exact McNemar tests condition on these discordant pairs, without a multiple-comparison correction. One attempt per issue and concentration in a few repositories limit the conclusions.
+
+Recompute any pair with `python3 benchmarks/agents/scores.py results/agents --pair native index`. The [full protocol](../../benchmarks/AGENT-EVAL.md) describes the isolation and scoring rules. The original two-model study follows.
 
 ## Did the coding agent fix the issue?
 
@@ -48,7 +97,7 @@ An agent can reach the 30-call limit with a working patch. The second row requir
 
 We checked all 100 environments with an inert patch and the reference patch. All 100 inert controls failed. The reference patch passed on 99. On `django__django-15103` it fixed the target behavior, but a separate HTML regression test failed. Keeping only the 99 environments with both expected outcomes gives 69/99 for Original and 63/99 for Distill.
 
-**The six-task gap comes from empty diffs.** On ten tasks Original passed and Distill left no patch. The reverse happened four times. When both produced a patch, each won four tasks the other missed. A missing patch can reflect time spent exploring, a bad tool response or failure to finish an edit. All 200 sessions experienced at least one decode page miss.
+**The six-task gap comes from empty diffs.** On ten tasks Original passed and Distill left no patch. The reverse happened four times. When both produced a patch, each won four tasks the other missed. A missing patch can reflect time spent exploring, a bad tool response or failure to finish an edit. All 200 Original and Distill coding sessions experienced at least one decode page miss.
 
 We checked the file paths in every passing patch. One Distill patch (`django__django-14011`) also touched a file replaced by the graded tests. We independently verified that the change to `basehttp.py` alone passed.
 
@@ -127,9 +176,12 @@ We replayed **64 concurrent requests** on a single RTX 5090. The inputs containe
 | System | Prefill + setup | Counted tokens | Decode time | Decode tok/s | Ended by 256 | Decode reads |
 |---|---:|---:|---:|---:|---:|---:|
 | [Original](sweoriginal.json) | 91.1 s | 10,959 | 10.694 s | 1,025 | 42 / 64 | 15,509.3 MiB |
+| [Native](sweinitial.json) | 91.2 s | 11,860 | 5.332 s | 2,224 | 38 / 64 | 5,892.0 MiB |
 | [Distill](swedistill.json) | 91.2 s | 11,429 | 5.284 s | 2,163 | 41 / 64 | 5,730.9 MiB |
+| [Index](sweindex.json) | 91.1 s | 11,609 | 5.674 s | 2,046 | 42 / 64 | 7,180.3 MiB |
+| [Index + Mixer](swemixer.json) | 91.1 s | 11,155 | 5.530 s | 2,017 | 42 / 64 | 6,649.5 MiB |
 
-Before these episodes started, we fixed the sample to issues 21–84 in the historical order. Each contributes its longest Distill input up to 65,536 tokens. Both arms see exactly those inputs. This deliberately emphasizes long histories and includes unsuccessful attempts. We capped each response at 256 tokens, removed the first token supplied by prefill and counted only tokens before EOS. Once a request ends, it contributes no more tokens but keeps its batch slot.
+Before these episodes started, we fixed the sample to issues 21–84 in the historical order. Each contributes its longest Distill input up to 65,536 tokens. Every arm receives the same inputs. This deliberately emphasizes long histories and includes unsuccessful attempts. We capped each response at 256 tokens, removed the first token supplied by prefill and counted only tokens before EOS. Once a request ends, it contributes no more tokens but keeps its batch slot.
 
 This measures batched generation on the real storage path. It excludes tool execution and grading. It does not measure end-to-end issue resolution time or the number of parallel containers a workstation can host.
 

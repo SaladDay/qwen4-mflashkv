@@ -1,0 +1,55 @@
+{
+  "base": "RadixArk/Qwen4-35B-A3B-NVFP4",
+  "revision": "b5e5f103d0413640b83981af5b9cb932fd0e6d53",
+  "native": {
+    "mode": "offload_m3_v2",
+    "adapter": "native:residual",
+    "checkpoint": null,
+    "lead": 3,
+    "tested_residency_bonuses": [
+      0.0,
+      0.15
+    ]
+  },
+  "tag": "v0.3.0",
+  "recommended": "index",
+  "checkpoints": {
+    "index": {
+      "file": "qwen4-index.safetensors",
+      "step": 998,
+      "base_update_sha256": "85078a319c7c248f3ecb5a3f841649832dc8254824edde0fd4c779f2f2f97eef",
+      "sha256": "df76e046e5f693fbac02a12783dfd8d4deded80e07896b4dc251bb7050a2b55d",
+      "bytes": 68160040,
+      "lead": 3,
+      "shared": "residual",
+      "scope": "qsa",
+      "updated_parameters": 10485760,
+      "new_tensors": 0,
+      "changed_key_rows": 0,
+      "changed_query": 9546991,
+      "changed_mixer": 0,
+      "tensors": 20,
+      "added_parameters": 0,
+      "residency_bonus": 0.15
+    },
+    "mixer": {
+      "file": "qwen4-mixer.safetensors",
+      "step": 998,
+      "base_update_sha256": "85078a319c7c248f3ecb5a3f841649832dc8254824edde0fd4c779f2f2f97eef",
+      "sha256": "c73feb89b37e13cc14e4338ab8302c9d3a153d7f54a4513a3a054233ba9c8772",
+      "bytes": 68160040,
+      "lead": 3,
+      "shared": "residual",
+      "scope": "qsa",
+      "updated_parameters": 31457280,
+      "new_tensors": 0,
+      "changed_key_rows": 0,
+      "changed_query": 9548209,
+      "changed_mixer": 5450229,
+      "tensors": 20,
+      "added_parameters": 0,
+      "residency_bonus": 0.15
+    }
+  },
+  "plan_sha256": "627b50a24c860d212be179c2a358eb65a8b471b108fc3ab9af81caa39147f24a"
+}

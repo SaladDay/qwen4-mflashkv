@@ -1,0 +1,24 @@
+{
+  "index": {
+    "checkpoint_sha256": "df76e046e5f693fbac02a12783dfd8d4deded80e07896b4dc251bb7050a2b55d",
+    "initial_sha256": "85078a319c7c248f3ecb5a3f841649832dc8254824edde0fd4c779f2f2f97eef",
+    "base_identical_tensors": 20,
+    "bytes": 46861194748,
+    "base_tensors": 124267,
+    "mixer_tensors_changed": 0,
+    "trainable": 10485760,
+    "heads": 0,
+    "indexers": 10
+  },
+  "mixer": {
+    "checkpoint_sha256": "c73feb89b37e13cc14e4338ab8302c9d3a153d7f54a4513a3a054233ba9c8772",
+    "initial_sha256": "85078a319c7c248f3ecb5a3f841649832dc8254824edde0fd4c779f2f2f97eef",
+    "base_identical_tensors": 20,
+    "bytes": 46861194748,
+    "base_tensors": 124267,
+    "mixer_tensors_changed": 10,
+    "trainable": 31457280,
+    "heads": 0,
+    "indexers": 10
+  }
+}

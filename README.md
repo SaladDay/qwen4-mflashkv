@@ -1,91 +1,82 @@
 # MFlashKV for Qwen4
 
-[Weights](https://github.com/SaladDay/qwen4-mflashkv/releases/tag/v0.2.0) · [Run locally](runtime/README.md) · [Technical report](results/joint/ONLINE.md) · [Benchmarks](benchmarks/JOINT.md) · [Training](training/joint/README.md)
+[Download Index](https://github.com/SaladDay/qwen4-mflashkv/releases/tag/v0.3.0) · [Run locally](runtime/README.md) · [Technical report](results/adaptation/README.md) · [Benchmarks](benchmarks/JOINT.md) · [Training](training/joint/ADAPTATION.md)
 
-On **one 32 GB RTX 5090**, Qwen4-35B-A3B served **56 × 256K** in a single batch with **140 GiB of active KV** on NVMe. At **32 × 256K** it decoded **1,221 tok/s**, up from 570 with on-demand reads. At **12 × 1M** it decoded **570 tok/s**. The highest rate we measured on short prompts was **5,375 tok/s at 128 × 4K**.
+**Index** is a post-trained Qwen4-35B-A3B for GPU-managed NVMe inference. On **one 32 GB RTX 5090** it decoded **56 × 256K** at **545 tok/s** with **140 GiB of active KV** in one batch. It delivered **1,139 tok/s at 32 × 256K**, **531 tok/s at 8 × 1M** and **5,375 tok/s at 128 × 4K**.
 
-Qwen4 normally decides which KV pages it needs when it reaches attention. We run the **same indexer three layers early** to start an NVMe read. At attention the current query selects again from the available pages. Both decisions use Qwen4’s own weights. The architecture adds **zero parameters**.
+We adapted [MFlashKV](https://github.com/MiniMax-AI/MFlashKV) to Qwen4 by running each sparse layer’s own indexer three layers early. The GPU starts one read while the model computes. At attention, the same indexer chooses again from the pages that are available. **We trained the query weights for both decisions.** This adds no parameters and keeps the original weight layout.
 
-**Distill** is our jointly trained model. We trained the attention input mixers and the index queries on long answers that Qwen4 generated with the early selector. During training the student can attend only to resident pages and those chosen for the single early read. It learns from an original Qwen4 teacher that can search the full history.
+![Rates, exact QA answers and natural stops on the same RTX 5090 at two batch sizes](figures/joint/index-baseline.png)
 
-![Aggregate decode on one RTX 5090, with separate answer and natural stopping checks at 1M](figures/joint/systems.png)
+Each column is a separate test. QA counts exact answers. EOS counts briefings that ended naturally within 4,096 tokens. The GPU-only decode and [QA runs](results/lookahead/qa/qahbm256.scores.json) split 32 requests into 11 batches. Its KV budget cannot hold one 1M request.
 
-In the chart, QA counts exact answers to 64 questions. EOS counts natural stops on eight separate 1M briefings, each with a 4,096-token budget. We also [read the drafts and checked for recurring lists](results/joint/ONLINE.md#did-the-model-finish). A stop alone cannot establish that an answer is useful.
+## What does the SSD make possible?
 
-## Performance on one 32 GB RTX 5090
+Our [GPU-only configuration](results/lookahead/decode/basewaves.json) fits three 256K prompts at once. Serving the same 32 inputs in waves delivered **318 tok/s**. Moving the history to NVMe let the original model serve all 32 at **570 tok/s** with on-demand reads. Index ran the batch at **1,139 tok/s**. Native reached **1,220 tok/s** with the original weights. Its policy changes which pages are selected, favors resident pages and starts reads early. Together these changes cut reads from 112.92 to 44.44 MiB per step. A [separate timing experiment](results/joint/ONLINE.md#how-much-time-does-issuing-reads-early-save) measures the effect of early submission alone.
 
-| Batch | Active KV, GiB | GPU KV pool, GiB | Decode tok/s | Per request | Batch time |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| 1 × 4K | 0.04 | 3.5 | **124** | 124.5 | 3.6 s |
-| 96 × 4K | 3.75 | 3.5 | **4,743** | 49.4 | 35.1 s |
-| 128 × 4K | 5.00 | 3.5 | **4,620** | 36.1 | 46.5 s |
-| 128 × 4K | 5.00 | 4.5 | **5,375** | 42.0 | 46.0 s |
-| 32 × 16K | 5.00 | 3.5 | **2,302** | 71.9 | 32.4 s |
-| 32 × 256K | 80.00 | 3.5 | **1,221** | 38.1 | 485.7 s |
-| 48 × 256K | 120.00 | 1.75 | **785** | 16.4 | 785.2 s |
-| 56 × 256K | 140.00 | 1.25 | **581** | 10.4 | 1,201.8 s |
-| 8 × 1M | 79.96 | 2.375 | **538** | 67.3 | 1,174.1 s |
-| 12 × 1M | 119.94 | 1.25 | **570** | 47.5 | 2,788.6 s |
+| Requests × context | Active KV (GiB) | GPU KV pool (GiB) | Decode tok/s | tok/s per request | Prefill + setup (s) | Batch time (s) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| [1 × 4K](results/native/decode/indexroom4.json) | 0.04 | 4.5 | 125 | 124.9 | 1.5 | 3.6 |
+| [4 × 4K](results/native/decode/indexroom4.json) | 0.16 | 4.5 | 448 | 112.0 | 1.2 | 3.6 |
+| [32 × 4K](results/native/decode/indexroom4.json) | 1.25 | 4.5 | 2,302 | 71.9 | 9.9 | 13.4 |
+| [96 × 4K](results/native/decode/indexroom4.json) | 3.75 | 4.5 | 4,806 | 50.1 | 29.7 | 34.8 |
+| [128 × 4K](results/native/decode/indexroom4.json) | 5.00 | 4.5 | 5,375 | 42.0 | 39.7 | 45.8 |
+| [1 × 16K](results/native/decode/indexshort16.json) | 0.16 | 3.5 | 124 | 124.3 | 2.1 | 4.2 |
+| [4 × 16K](results/native/decode/indexshort16.json) | 0.62 | 3.5 | 445 | 111.2 | 3.6 | 6.0 |
+| [32 × 16K](results/native/decode/indexshort16.json) | 5.00 | 3.5 | 2,288 | 71.5 | 28.9 | 32.5 |
+| [8 × 64K](results/native/decode/indexshort16.json) | 5.00 | 3.5 | 795 | 99.4 | 29.1 | 31.7 |
+| [32 × 256K](results/native/decode/index256.json) | 80.00 | 3.5 | 1,139 | 35.6 | 479.9 | 487.1 |
+| [48 × 256K](results/native/decode/indexwide48.json) | 120.00 | 1.75 | 739 | 15.4 | 770.2 | 786.6 |
+| [56 × 256K](results/native/decode/indexpeak56.json) | 140.00 | 1.25 | 545 | 9.7 | 1,181.9 | 1,208.0 |
+| [8 × 1M](results/native/decode/index1m.json) | 79.96 | 2.375 | 531 | 66.4 | 1,177.0 | 1,181.0 |
+| [12 × 1M](results/native/decode/indexwide12.json) | 119.94 | 1.25 | 570 | 47.5 | 2,799.5 | 2,805.0 |
 
-These are aggregate rates for **Distill, +0.15**. The [GPU-only run](results/lookahead/decode/basewaves.json) allocated 796,288 token slots. That fits three 256K prompts at a time. A single 1M prompt exceeds this budget. The GPU-only run processed the same 32 inputs in 11 batches at 318 tok/s. With on-demand SSD reads the original model ran all 32 at 570 tok/s. Using the trained model and early reads reached **2.14×** that rate. Unmodified Qwen4 with the same early reads reached 1,220 tok/s.
+The table shows **Index** with a +0.15 cache residency bonus. Active KV counts all FP8 history at the start of decode, at 10 KiB per token. The GPU pool excludes the model, compressed index and workspaces. K means 1,024 and the 1M timing prompts contain 1,048,064 tokens.
 
-Decode counts tokens delivered before EOS over 245 synchronized steps. For 256 generated tokens per request, prefill dominates. The 32 × 256K batch took 486 s including prefill and setup, versus 462 s across the GPU-only batches. The **3.84×** decode ratio does not measure end-to-end latency.
-
-In a separate [free-generation test](results/joint/ONLINE.md#what-happens-when-one-answer-is-much-longer), the 8 × 1M batch delivered about 328 tok/s after prefill. Shorter answers left idle slots until the longest request finished.
-
-Active KV counts all FP8 history at the start of decode, at 10 KiB per token. The GPU KV pool excludes the model, compressed index and workspaces. K denotes 1,024. The 1M timing inputs contain 1,048,064 tokens. [Per-run data](results/native/decode.csv) · [Timing method](benchmarks/README.md#what-counts-as-throughput)
-
-## What changed in the model?
-
-![The target indexer starts a read at L−3 and selects again at L](figures/joint/shared-index.png)
-
-1. **At L−3**, the target layer’s mixer and index projection read an earlier residual state. We average that estimate with the previous token’s query and search the compressed index.
-2. **While the model computes**, the GPU reserves slots and issues NVMe reads. Each 4 KiB page holds four tokens at one attention layer. The [driver](https://github.com/MiniMax-AI/MFlashKV/pull/27) uses a 4 MiB host DMA buffer for transfers. There is no persistent host KV cache.
-3. **At L**, the current query ranks resident and incoming pages. Long histories use 512 pages. Attention waits for outstanding reads, with no second trip to the SSD. A page missed by both the cache and the forecast is unavailable for that step.
-
-We took the early read idea from [MiniMax MFlashKV](https://github.com/MiniMax-AI/MFlashKV) and [MiniMax M4](https://github.com/MiniMax-AI/MiniMax-M4). The [joint training runs](results/joint/ONLINE.md#joint-training-on-generated-answers) update the attention input mixer and index query in each of the ten sparse attention layers. With only the pages that an early read can make available, the decoder learns to predict the next token. The indexer learns which pages to fetch. We retain the original key rows and weight layout.
+We count tokens delivered before EOS over 245 synchronized steps. For these 256-token runs, prefill dominates. At 32 × 256K the full batch took **487 seconds** against 462 seconds across the GPU-only batches. Longer answers also leave idle slots when requests end at different times. In [free generation](results/adaptation/README.md) Index delivered about **367 tok/s** after prefill at 8 × 1M. [Timing method](benchmarks/README.md#what-counts-as-throughput) · [All runs](results/native/decode.csv)
 
 ## What did training change?
 
-LongBench v2 uses the full 503-question set. The 132 exact-match questions come from two 1M inputs. Both tests use mapped host pages. The last column counts separate 4,096-token briefings on physical NVMe.
+[Native](results/adaptation/PROTOCOL.md) uses the original weights with the same early reads as Index. We use this comparison to estimate the effect of the weight update. Distill and Index + Mixer also change the backbone’s attention input mixers.
 
-| System | LongBench v2 | 1M QA exact | 1M natural stops |
-| --- | ---: | ---: | ---: |
-| Original, on demand | 268/503 | 92/132 | 8/8 |
-| Native, no bonus | 265/503 | 98/132 | 8/8 |
-| Native, +0.15 | 266/503 | 95/132 | 8/8 |
-| Online, +0.15 | 272/503 | 58/132 | 6/8 |
-| Response, +0.15 | 265/503 | 90/132 | 7/8 |
-| Recovery, +0.15 | 261/503 | 96/132 | 6/8 |
-| Distill, +0.15 | 261/503 | 100/132 | 8/8 |
-| Replay, +0.15 | 263/503 | 97/132 | 7/8 |
+| Model | SWE tests / 100 | Submitted and passed / 100 | BFCL / 200 | LongBench v2 / 503 | Briefings ended / 40 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Original, on demand | 69 | 36 | 132 | 268 | 40 |
+| Native | 70 | 32 | 129 | 266 | 39 |
+| Distill | 63 | 32 | 131 | 261 | 37 |
+| **Index** | **73** | **34** | **130** | **266** | **40** |
+| Index + Mixer | 69 | 26 | 130 | 259 | 37 |
 
-The closest control is **Native +0.15**. It uses the same early reads and the unmodified weights. Both finished all eight physical briefings. Distill answered five more questions exactly on two other 1M prompts and five fewer on LongBench v2. The two QA prompts are too few to establish a general gain. IFEval strict fell from 436 to 433 out of 541.
+On a [100-issue SWE-bench Verified subset](results/agents/README.md), Index passed the selected tests on seven issues that Native missed. Native passed four that Index missed. Counting only explicit submissions narrows the difference. These are local test results with one attempt per issue. The sample is too small to establish a general capability gain. Index repeated long passages in two BFCL episodes and recovered in one.
 
-Online and Recovery are historical controls. Their [training replay had a writeback error](results/joint/ONLINE.md#joint-training-on-the-deployed-decoder). Distill trained independently.
+The task suites use mapped host pages. The 40 long briefings ran on NVMe. All 40 Index answers stopped naturally with no detected cycles. Two of the eight 1M answers began with outlines of 84 and 100 items, well beyond the requested 500-word format. At 8 × 1M, [perplexity](results/adaptation/README.md#five-models-on-the-same-nvme-path) changed by −0.07% relative to Native and exact answers fell from 37 to 35 out of 64.
 
-The [long-answer study](results/joint/ONLINE.md#did-the-model-finish) explains why we chose Distill. Online had the highest LongBench score in this comparison, yet looped for over 7,000 tokens in one answer. Distill finished all eight separate 8,192-token tests. It still overran word counts and produced a 100-item outline before one physical briefing. We saw no persistent cycles in these 16 outputs. This is a limited test, and errors of fact remain.
+We also [replayed 64 coding calls on NVMe](results/agents/README.md#one-model-call-per-coding-session-on-physical-nvme). On the same 1.63 million input tokens, Index delivered **2,046 tok/s** during decode versus **1,025** on demand. This excludes tool execution and grading.
 
-At **32 × 256K** with a 4,096-token limit, Distill finished 29/32 answers, Native finished 31/32 and Original finished 32/32. The four incomplete drafts continued covering new reports. [Review of the capped answers](results/joint/ONLINE.md#did-the-selected-model-finish-at-higher-concurrency)
+## How it works
 
-In [multi-turn agent tests](results/agents/README.md), Distill passed **63/100** coding issues against **69/100** for Original with the same selected tests. Requiring an explicit submission gives 32 vs 36. Distill repeated long passages while reasoning on two issues. It recovered on one. On BFCL long context the pair scored **131 vs 132 out of 200**. Both studies used mapped pages.
+![A single early read at L−3 and a final selection at L](figures/joint/shared-index.png)
 
-We also [replayed one model call from each of 64 coding sessions](results/agents/README.md#one-model-call-per-coding-session-on-physical-nvme) in a single batch on NVMe. On the same 1.63 million input tokens, Distill delivered **2,163 tok/s** during decode versus **1,025** on demand. Prefill took about 91 seconds in both runs. This timing excludes tool execution.
+1. **At L−3**, the target layer’s input mixer and index query read the earlier residual. We average the estimate with the previous token’s query and search the compressed index.
+2. **During compute**, the GPU submits and polls NVMe requests. Each 4 KiB page holds four tokens at one layer. The [Shared driver](https://github.com/MiniMax-AI/MFlashKV/pull/27) stages transfers through a 4 MiB host DMA buffer. This path uses no host KV cache. The separate 20.48 GB N-gram table and the input embeddings stay in host memory.
+3. **At L**, the current query ranks resident and incoming pages. Long histories use 512 pages. A page outside both the forecast and the cache is unavailable for this step. Attention waits only for the outstanding reads.
 
-## Run it
+[Post-training](training/joint/ADAPTATION.md) simulates that restriction. A frozen teacher scores the union of its own choices and the student’s proposals. The student learns to select pages early and rank the available pages at attention. We updated the ten existing index queries over 998 windows and 651,383 continuation positions. Keys, mixers and all other weights stay fixed.
 
-Start with the [verified base and GPU-only setup](runtime/README.md#start-without-a-storage-target). Then [download and verify Distill](runtime/README.md#install-the-jointly-trained-model). Its 65 MiB file contains all 20 replacement tensors. Choose one way to load it.
+## Run Index
 
-- **Use the base and update together.** The [benchmark commands](benchmarks/JOINT.md#run-distill-on-long-prompts) load the file directly and set the measured +0.15 prefetch bonus.
-- **Build a complete Qwen4 directory.** The [export command](runtime/README.md#write-a-complete-checkpoint) produces 11 standalone shards. It needs 46 GiB of disk space. Use the exported directory with `ADAPTER=native:residual` and omit `--adaptation`.
+Start with [GPU-only setup](runtime/README.md#start-without-a-storage-target), then [download and verify the weights](runtime/README.md#index-checkpoints). The 65 MiB file contains the complete replacement tensors relative to the pinned base.
 
-Both paths use the [SGLang runtime](runtime/README.md) with NVFP4 experts via Marlin and 71 FP8 projections. The [local worker](runtime/SERVE.md) accepts variable-length requests at batch boundaries. It serves one trusted user with greedy text generation and has no uptime guarantee.
+- [Run with the base and update together](benchmarks/JOINT.md#run-index-on-long-prompts) to reproduce the measured configuration.
+- [Export 11 standalone shards](runtime/README.md#write-a-complete-checkpoint) with 46 GiB of free disk. Use the exported model with `ADAPTER=native:residual` and omit `--adaptation`.
+
+Both use [SGLang](runtime/README.md) with NVFP4 experts via Marlin and 71 FP8 projections. The [local worker](runtime/SERVE.md) accepts variable-length requests at batch boundaries for one trusted user.
 
 > [!CAUTION]
 > SSD tests overwrite raw blocks on a dedicated scratch partition. Read [the device requirements](runtime/README.md#attach-one-disposable-partition) before attaching it. Training and GPU-only tests need no raw device.
 
 ## Further experiments
 
-[Independent predictor](cache/qwen4-l3.safetensors) · [Predictor scaling](results/lookahead/README.md#lookahead-predictor-scaling) · [One-layer lead](results/native/README.md) · [NVFP4, FP8 and speculative decoding](results/lookahead/README.md#what-stayed-in-the-engine) · [Previous-query baseline](results/previous-query/README.md) · [Host cache](docs/host-cache.md)
+[Distill v0.2.0](https://github.com/SaladDay/qwen4-mflashkv/releases/tag/v0.2.0) · [Earlier training runs](results/joint/ONLINE.md) · [Predictor scaling](results/lookahead/README.md#lookahead-predictor-scaling) · [Independent predictor](cache/qwen4-l3.safetensors) · [One-layer lead](results/native/README.md) · [NVFP4, FP8 and speculative decoding](results/lookahead/README.md#what-stayed-in-the-engine) · [Previous-query baseline](results/previous-query/README.md) · [Host cache](docs/host-cache.md)
 
-This project builds on [MFlashKV](https://github.com/MiniMax-AI/MFlashKV), [SGLang](https://github.com/sgl-project/sglang) and [FlashInfer](runtime/NOTICE). Each study reports its own runtime configuration.
+This project builds on [MiniMax M4](https://github.com/MiniMax-AI/MiniMax-M4), [MFlashKV](https://github.com/MiniMax-AI/MFlashKV), [SGLang](https://github.com/sgl-project/sglang) and [FlashInfer](runtime/NOTICE). Each study reports its own runtime configuration.

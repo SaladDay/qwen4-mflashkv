@@ -1,10 +1,12 @@
 """Compute repetition and paired outcomes without exposing messages or patches."""
+import argparse
 import json
 from pathlib import Path
 import statistics
-import sys
 
 from tasks import manifest
+
+ARMS = ("original", "native", "distill", "index", "mixer")
 
 
 def aliases():
@@ -106,15 +108,27 @@ def metrics(rows):
     )
 
 
-def paired(rows, suite):
+def paired(rows, suite, arms=("original", "distill")):
+    first, second = arms
+    if first == second:
+        raise ValueError("Choose two different models")
+    # The inert and reference patches test the task environment once, on any arm.
+    controls, selected = {}, []
+    for row in rows:
+        if suite == "swe" and "control" in row:
+            check = row["control"]
+            if not check or controls.setdefault(row["id"], check) != check:
+                raise ValueError("Missing or inconsistent controls")
+        if row["arm"] in arms:
+            selected.append(row)
     keys = ([r["instance_id"] for r in manifest()] if suite == "swe"
             else [f"multi_turn_long_context_{i}" for i in range(200)])
-    data = {(r["arm"], r["id"]): r for r in rows}
-    if len(rows) != 2 * len(keys) or len(data) != len(rows):
+    data = {(r["arm"], r["id"]): r for r in selected}
+    if len(selected) != 2 * len(keys) or len(data) != len(selected):
         raise ValueError("Incomplete or duplicate episodes")
-    left, right = [[data[arm, key] for key in keys] for arm in ("original", "distill")]
+    left, right = [[data[arm, key] for key in keys] for arm in arms]
     out = {}
-    for arm, records in zip(("original", "distill"), (left, right)):
+    for arm, records in zip(arms, (left, right)):
         report = metrics(records)
         if suite == "swe":
             submitted = [r for r in records if r["status"] == "Submitted"]
@@ -130,25 +144,27 @@ def paired(rows, suite):
             report["step_limit"] = sum(r["status"] == "step_limit" for r in records)
             report["context_limit"] = sum(r["status"] == "context_limit" for r in records)
         out[arm] = report
-    for name, a, b in (("both", True, True), ("original_only", True, False),
-                       ("distill_only", False, True), ("neither", False, False)):
+    for name, a, b in (("both", True, True), (first + "_only", True, False),
+                       (second + "_only", False, True), ("neither", False, False)):
         out[name] = sum(x["pass_tests"] == a and y["pass_tests"] == b for x, y in zip(left, right))
-    if suite == "swe" and any("control" in r for r in rows):
-        ok = []
-        for x, y in zip(left, right):
-            control = x.get("control", y.get("control"))
-            if not control or x.get("control", control) != y.get("control", control):
-                raise ValueError("Missing or inconsistent controls")
-            ok.append(control[0].startswith("test_failed_rc_") and control[1] == "pass")
-        out["verified_controls"] = dict(
-            n=sum(ok), original=sum(v["pass_tests"] for v, matched in zip(left, ok) if matched),
-            distill=sum(v["pass_tests"] for v, matched in zip(right, ok) if matched),
-        )
+    if controls:
+        if controls.keys() != set(keys):
+            raise ValueError("Incomplete task controls")
+        ok = [controls[k][0].startswith("test_failed_rc_") and controls[k][1] == "pass" for k in keys]
+        out["verified_controls"] = {
+            "n": sum(ok),
+            first: sum(v["pass_tests"] for v, matched in zip(left, ok) if matched),
+            second: sum(v["pass_tests"] for v, matched in zip(right, ok) if matched),
+        }
     return out
 
 
 if __name__ == "__main__":
-    root = Path(sys.argv[1])
+    parser = argparse.ArgumentParser()
+    parser.add_argument("root", type=Path)
+    parser.add_argument("--pair", nargs=2, choices=ARMS, default=("original", "distill"))
+    args = parser.parse_args()
+    root = args.root
     for suite in ("swe", "bfcl"):
         result = root / (suite + ".jsonl")
         if result.exists():
@@ -157,4 +173,4 @@ if __name__ == "__main__":
             data = [json.loads(p.read_text()) for p in (root / suite).glob("*/*/score.json")]
         else:
             continue
-        print(suite, json.dumps(paired(data, suite), indent=2))
+        print(suite, json.dumps(paired(data, suite, args.pair), indent=2))

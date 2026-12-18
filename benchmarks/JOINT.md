@@ -1,10 +1,10 @@
-# Run the joint Qwen4 model
+# Run Qwen4 with the trained index
 
-[Performance and long answers](../results/joint/ONLINE.md) · [Earlier study](../results/joint/README.md) · [Model weights](../runtime/README.md#install-the-jointly-trained-model) · [Training](../training/joint/README.md)
+[Index results](../results/adaptation/README.md) · [Distill results](../results/joint/ONLINE.md) · [Model weights](../runtime/README.md#install-the-jointly-trained-model) · [Training](../training/joint/README.md)
 
 Use Bash from the root of this checkout. Follow the [runtime setup](../runtime/README.md). Keep outputs outside the checkout. Set a new `RESULT` for every run. First prepare [the example](README.md#first-run) and [the remaining data](README.md#prepare-the-remaining-inputs).
 
-[Download and verify Distill](../runtime/README.md#install-the-jointly-trained-model) in `$WORK/distill.safetensors`. Use the pinned base in `MODEL`. The GPU-only and long-context examples use this update. To switch to a different [training run](../results/joint/ONLINE.md), substitute that file. **Distill**, **Replay**, **Response**, **Recovery** and **Online** use `--residency-bonus .15` for the matrix runner, including packed QA, and `--bonus .15` for other scripts. Keep prompt IDs, GPU slots and arithmetic fixed across runs.
+[Download and verify Index](../runtime/README.md#index-checkpoints) in `$WORK/index.safetensors`. Use the pinned base in `MODEL`. To reproduce an earlier trial, use the matching [update](../runtime/README.md#available-checkpoints). [Index and Index + Mixer](../runtime/README.md#index-checkpoints), **Distill**, **Replay**, **Response**, **Recovery** and **Online** use `--residency-bonus .15` for the matrix runner, including packed QA, and `--bonus .15` for other scripts. Keep prompt IDs, GPU slots and arithmetic fixed across runs.
 
 For the **Native** control, skip the update download. Use the [original weights](#run-native-on-the-original-weights).
 
@@ -20,12 +20,12 @@ echo "c7a0042649eda57ab1350b3e96bc34b1bc60d49f55ff4c9de83c4a8dc250df16  $WORK/sh
 
 For Aligned, set `--residency-bonus 0` for the matrix runner or `--bonus 0` for the quality and generation scripts. For the Independent (`full`) and Relative (`rel`) controls substitute the corresponding [weight file](../results/joint/models.json) and retain 0.15. Use exactly one update per model.
 
-The GPU-only example below works with no SSD target. It loads the trained Qwen4 mixer weights.
+The GPU-only example below works with no SSD target. It loads the trained queries and selects pages at the attention layer.
 
 ```bash
 unset SHARED_PARTITION LOCAL_LIB ADAPTER
 RESULT=joint-hbm.json bash runtime/run.sh python3 -B -u scripts/bench_fullcard_sglang.py \
-  --mode hbm --adaptation /work/distill.safetensors --matrix 32x8 --max-reqs 8 \
+  --mode hbm --adaptation /work/index.safetensors --matrix 32x8 --max-reqs 8 \
   --prompt-dir /work/normal/8 --host-input --prefill-chunk 8192 \
   --mem-fraction-static .92 --fp8-linear /work/linear.safetensors
 ```
@@ -35,43 +35,43 @@ RESULT=joint-hbm.json bash runtime/run.sh python3 -B -u scripts/bench_fullcard_s
 > [!CAUTION]
 > Local storage tests overwrite raw blocks. They require a dedicated, disposable partition. Follow the [attachment and shutdown instructions](../runtime/README.md#attach-one-disposable-partition). Confirm the available space for the chosen build. Run just one storage job at a time.
 
-### Run Distill on long prompts
+### Run Index on long prompts
 
 Keep `MODEL` pointed at the unmodified checkpoint. Use the 85 GiB build on the attached partition. The [first run](README.md#first-run) creates the 1M inputs and the [remaining inputs](README.md#prepare-the-remaining-inputs) include the 256K set. Each invocation below uses the model’s own indexer at L−3 and L. The bonus applies only when deciding what to fetch.
 
 ```bash
 unset ADAPTER
 export LOCAL_LIB="$PWD/build/libmflashkv_qwen4_local_2228224.so"
-native=(--mode offload_m3_v2 --adaptation /work/distill.safetensors --host-input --prefill-chunk 8192 --mem-fraction-static .94
+model=(--mode offload_m3_v2 --adaptation /work/index.safetensors --host-input --prefill-chunk 8192 --mem-fraction-static .94
         --fp8-linear /work/linear.safetensors --residency-bonus .15)
-RESULT=distill-256.json bash runtime/run.sh \
-  python3 -B -u scripts/bench_fullcard_sglang.py "${native[@]}" \
+RESULT=index-256.json bash runtime/run.sh \
+  python3 -B -u scripts/bench_fullcard_sglang.py "${model[@]}" \
   --matrix 256x32 --max-reqs 32 --prompt-dir /work/normal/32 --hbm-slots 917504
-RESULT=distill-1m.json bash runtime/run.sh \
-  python3 -B -u scripts/bench_fullcard_sglang.py "${native[@]}" \
+RESULT=index-1m.json bash runtime/run.sh \
+  python3 -B -u scripts/bench_fullcard_sglang.py "${model[@]}" \
   --matrix 1024x8 --max-reqs 8 --prompt-dir /work/normal/8 --hbm-slots 622592
 ```
 
-For **Online**, use `--adaptation /work/online.safetensors` in the array. Give each result a new name. For the 120 GiB batches, switch to the **125 GiB build**. Use the [wide input directories](README.md#prepare-the-remaining-inputs). We reduced the prefill chunk to 4,096 tokens at 12 × 1M.
+For **Distill**, **Index + Mixer** or **Online**, replace `index.safetensors` with `distill.safetensors`, `mixer.safetensors` or `online.safetensors` in the array. Keep the remaining arguments unchanged for throughput, PPL, QA and free generation. Give each result a new name. For the 120 GiB batches, switch to the **125 GiB build**. Use the [wide input directories](README.md#prepare-the-remaining-inputs). We reduced the prefill chunk to 4,096 tokens at 12 × 1M.
 
 ```bash
 export LOCAL_LIB="$PWD/build/libmflashkv_qwen4_local_3276800.so"
 wide=(python3 -B -u scripts/bench_fullcard_sglang.py --mode offload_m3_v2
-      --adaptation /work/distill.safetensors --host-input --mem-fraction-static .94
+      --adaptation /work/index.safetensors --host-input --mem-fraction-static .94
       --fp8-linear /work/linear.safetensors --residency-bonus .15)
-RESULT=distill-wide48.json bash runtime/run.sh "${wide[@]}" \
+RESULT=index-wide48.json bash runtime/run.sh "${wide[@]}" \
   --matrix 256x48 --max-reqs 48 --prompt-dir /work/wide/48 --prefill-chunk 8192 --hbm-slots 458752
-RESULT=distill-wide12.json bash runtime/run.sh "${wide[@]}" \
+RESULT=index-wide12.json bash runtime/run.sh "${wide[@]}" \
   --matrix 1024x12 --max-reqs 12 --prompt-dir /work/wide/12 --prefill-chunk 4096 --hbm-slots 327680
 ```
 
 ### Run Native on the original weights
 
-In either pair of long-context commands above, keep the base directory in `MODEL`, remove `--adaptation /work/distill.safetensors` from the array and set `ADAPTER=native:residual` on both invocations. Choose new result names. Keep `.15` for the matched control. For the no-bonus control set the bonus to zero.
+In either pair of long-context commands above, keep the base directory in `MODEL`, remove `--adaptation /work/index.safetensors` from the array and set `ADAPTER=native:residual` on both invocations. Choose new result names. Keep `.15` for the matched control. For the no-bonus control set the bonus to zero.
 
 ### How much does the GPU pool change throughput?
 
-Use the 4K inputs from [packet preparation](README.md#prepare-the-remaining-inputs). Use the [attached scratch device](../runtime/README.md#attach-one-disposable-partition) and the 15 GiB build. Keep the request order and arithmetic fixed. The two pool sizes are 3.5 and 4.5 GiB. Even the larger pool is smaller than the 5 GiB of active KV at 128 requests. Compare each row with the same batch size. The Native commands reuse the base tensors. They correspond to the byte-identical step 0 weights in the measured runs.
+Use the 4K inputs from [packet preparation](README.md#prepare-the-remaining-inputs). Use the [attached scratch device](../runtime/README.md#attach-one-disposable-partition) and the 15 GiB build. Keep the request order and arithmetic fixed. The two pool sizes are 3.5 and 4.5 GiB. The Index table uses 4.5 GiB. The previous Distill study used both sizes. Even the larger pool is smaller than the 5 GiB of active KV at 128 requests. Compare each row with the same batch size. The Native commands reuse the base tensors. They correspond to the byte-identical step 0 weights in the measured runs.
 
 ```bash
 unset ADAPTER
@@ -82,8 +82,8 @@ short=(python3 -B -u scripts/bench_fullcard_sglang.py --mode offload_m3_v2
        --fp8-linear /work/linear.safetensors --residency-bonus .15)
 for slots in 917504 1179648
 do
-  RESULT="distill-4k-$slots.json" bash runtime/run.sh "${short[@]}" \
-    --adaptation /work/distill.safetensors --hbm-slots "$slots"
+  RESULT="index-4k-$slots.json" bash runtime/run.sh "${short[@]}" \
+    --adaptation /work/index.safetensors --hbm-slots "$slots"
   ADAPTER=native:residual RESULT="native-4k-$slots.json" bash runtime/run.sh "${short[@]}" \
     --hbm-slots "$slots"
 done
@@ -99,12 +99,12 @@ GPU=cpu bash runtime/run.sh python3 -B benchmarks/packets.py /work/wide --batch 
 make local LOCAL_PAGES=4194304
 ```
 
-Confirm the attached scratch device, set `SHARED_PARTITION` as in the setup guide and use the original base with the Distill update.
+Confirm the attached scratch device, set `SHARED_PARTITION` as in the setup guide and use the original base with the Index update.
 
 ```bash
 export LOCAL_LIB="$PWD/build/libmflashkv_qwen4_local_4194304.so"
-RESULT=distill-56.json bash runtime/run.sh python3 -B -u scripts/bench_fullcard_sglang.py \
-  --mode offload_m3_v2 --adaptation /work/distill.safetensors --matrix 256x56 --max-reqs 56 \
+RESULT=index-56.json bash runtime/run.sh python3 -B -u scripts/bench_fullcard_sglang.py \
+  --mode offload_m3_v2 --adaptation /work/index.safetensors --matrix 256x56 --max-reqs 56 \
   --host-input --mem-fraction-static .94 --prompt-dir /work/wide/56 --prefill-chunk 4096 \
   --fp8-linear /work/linear.safetensors --hbm-slots 327680 --residency-bonus .15
 ```
@@ -145,6 +145,8 @@ For your own text, see [the single-prompt example](README.md#use-your-own-docume
 ### Input shapes
 
 The matrix command spells each entry as **length in Ki tokens × requests**. `1024` is capped at 1,048,064 tokens. The GPU pool is a count of 4 KiB slots **across all ten layers**. `LOCAL_PAGES` is an address limit **per layer**. These are independent quantities. Match the weights and `--residency-bonus` in each row. The two flags `--bonus` (quality) and `--residency-bonus` (matrix) control the same score adjustment.
+
+For `index` and `mixer` use the matching `distill` row with the corresponding replacement file. For example, `index256` uses the `distill256` row. Native uses the original tensors, recorded as `initial`. For `initialpeak56` use the `distillpeak56` row with Native. An `again` suffix indicates a fresh launch of the same command and a different result filename. We reran `mixer256`, `initial256`, then `index256`. To reconstruct [common prefix lengths](../results/adaptation/replicates.csv), compare the two private `output_ids` arrays for each row from position zero until the first mismatch. The release includes their hashes.
 
 | Run | Weights | Bonus | Matrix | Max requests | Chunk | Build | Slots | Inputs |
 | --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
@@ -375,7 +377,7 @@ The `longest_repeat` column measures the longest token sequence found twice in a
 
 To reproduce the [red marks](../results/joint/storage/repeat-positions.csv) from the token list passed to `repetition`, number the tokens starting at one. Record each index `j` from eight through the final token where `tuple(ids[j-8:j])` appeared at an earlier index. The file groups consecutive end positions into inclusive ranges. Prompts without a repeated window have no entry. The [prompt table](../results/joint/storage/fluency.csv) has all rows and digests.
 
-To check longer outputs, repeat the Original, Frozen, untrained Native (no bonus), Shared (no bonus) and Aligned (no bonus and +0.075) commands with `--max-new 8192` and new result names. All eight prompts fit unchanged. For Aligned use its own update in place of the Shared file. For Native use the Frozen command with `ADAPTER=native:residual`, no adaptation file and `--bonus 0`. For Native at +0.15 use the same command with `--bonus .15`. For Online, Response, Recovery, Distill and Replay unset `ADAPTER`, pass the corresponding file to `--adaptation` and use `--bonus .15`. No answer tokens are supplied to the model.
+To check longer outputs, repeat the Original, Frozen, untrained Native (no bonus), Shared (no bonus) and Aligned (no bonus and +0.075) commands with `--max-new 8192` and new result names. All eight prompts fit unchanged. For Aligned use its own update in place of the Shared file. For Native use the Frozen command with `ADAPTER=native:residual`, no adaptation file and `--bonus 0`. For Native at +0.15 use the same command with `--bonus .15`. For Online, Response, Recovery, Distill, Replay, Index and Index + Mixer unset `ADAPTER`, pass the corresponding file to `--adaptation` and use `--bonus .15`. No answer tokens are supplied to the model.
 
 For the two multi-question packets, include `--save-ids`. Decode the answer IDs using the pinned vocabulary before normalizing whitespace. Hide the model names, row identity and gold answers. Read responses in order of the first 12 hex characters of SHA256 over the ASCII bytes of `Q4 held out QA review`, a newline and the generated little-endian int32 IDs. Save the character offsets of each explicit short answer, zero-based with the end excluded. Use the final answer label or a clearly designated numbered answer. Keep all qualifiers. Ignore surrounding Markdown and labels. Omit ambiguous answers, missing answers and explicit abstentions. Count all three as incorrect. Evidence alone is insufficient.
 
@@ -592,7 +594,7 @@ RESULT=lb-joint-142.jsonl bash runtime/run.sh env MFLASHKV_LIB_PATH=/work/test-p
   --mode offload_m3_v2 --bonus .15 --adaptation /work/shared.safetensors --start 142 --stop 503
 ```
 
-The [Online comparison](../results/joint/ONLINE.md#task-accuracy-under-a-matched-policy) uses mapped pages for **both** sides. Run the same test library for on-demand Original, step 0, Online, Response, Recovery, Distill and Replay. Use ranges `0:15 15:60 60:503` for each of the six +0.15 checkpoints. For Native and Aligned +0.075 use `0:33 33:503`. Use the same scorer with the mapped Original outputs in place of the physical references. The number of input files can differ between arms.
+The [Online comparison](../results/joint/ONLINE.md#task-accuracy-under-a-matched-policy) uses mapped pages for **both** sides. Run the same test library for on-demand Original, step 0, Online, Response, Recovery, Distill and Replay. Use ranges `0:15 15:60 60:503` for the six +0.15 checkpoints and both new updates. For Native **without a bonus** and Aligned +0.075 use `0:33 33:503`. Use the same scorer with the mapped Original outputs in place of the physical references. The number of input files can differ between arms.
 
 Use either the uninterrupted commands or the recorded ranges for each arm. Keep them in separate output directories. Provide the scorer with exactly one answer per question. Sample a fresh arm with its declared access policy even on prompts where every page fits in the GPU pool. Do not compare throughput between transports.
 
@@ -600,7 +602,7 @@ The Aligned +0.075 and untrained Native follow-ups use the 15 GiB mapped library
 
 ### IFEval
 
-This control measures instruction following with no SSD traffic. The first arm uses the original NVFP4 model with its original BF16 projections. The second adds the FP8 projections used in the long-context experiments. The third also applies the trained mixer and index weights. For the current model replace `/work/joint.safetensors` with `/work/distill.safetensors`. Use a separate output file per model. Use the same GPU, input order and 2,048-token cap for all three runs.
+This control measures instruction following with no SSD traffic. The first arm uses the original NVFP4 model with its original BF16 projections. The second adds the FP8 projections used in the long-context experiments. The third also applies the trained mixer and index weights. For Distill, Index or Index + Mixer replace `/work/joint.safetensors` with `/work/distill.safetensors`, `/work/index.safetensors` or `/work/mixer.safetensors`. Use a separate output file per model. Use the same GPU, input order and 2,048-token cap for all three runs.
 
 ```bash
 unset SHARED_PARTITION LOCAL_LIB
@@ -653,7 +655,7 @@ done
 diff -u results/joint/comparisons.csv "$out/comparisons.csv"
 ```
 
-For the [step 0 vs step 384 comparison](../results/joint/ONLINE.md#task-accuracy-under-a-matched-policy), resample the difference for each question. To compare another update with step 0, replace `rows("online")` with `rows("distill")`, `rows("replay")`, `rows("response")` or `rows("recovery")`. All six checkpoints use the same bonus and mapped pages. The last subset drops only the two question strings identified in the earlier corpus audit.
+For the [step 0 vs step 384 comparison](../results/joint/ONLINE.md#task-accuracy-under-a-matched-policy), resample the difference for each question. To compare another update with step 0, replace `rows("online")` with `rows("index")`, `rows("mixer")`, `rows("distill")`, `rows("replay")`, `rows("response")` or `rows("recovery")`. These checkpoints use the same bonus and mapped pages. The last subset drops only the two question strings identified in the earlier corpus audit.
 
 ```bash
 PYTHONPATH=benchmarks python3 - <<'PY'

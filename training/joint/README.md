@@ -1,6 +1,6 @@
 # Training Qwen4 for L−3 prefetch
 
-[Measurements](../../results/joint/ONLINE.md) · [Earlier study](../../results/joint/README.md) · [Original head training](../README.md) · [Runtime](../../runtime/README.md)
+[Index and Index + Mixer](ADAPTATION.md) · [Distill measurements](../../results/joint/ONLINE.md) · [Earlier study](../../results/joint/README.md) · [Original head training](../README.md) · [Runtime](../../runtime/README.md)
 
 The model learns to read a history where most pages live on SSD. At L−3 the model estimates the next index query. It averages that estimate with the last real query and uses one index scan to nominate pages. At L the current query selects from what is available. No extra reads are allowed at L.
 

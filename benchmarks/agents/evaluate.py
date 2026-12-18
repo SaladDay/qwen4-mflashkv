@@ -7,7 +7,7 @@ from pathlib import Path
 import subprocess
 import sys
 
-from scores import portable, text_cycles
+from scores import ARMS, portable, text_cycles
 from tasks import tasks
 
 HERE = Path(__file__).resolve().parent
@@ -138,7 +138,7 @@ def main(args):
 if __name__ == "__main__":
     p = argparse.ArgumentParser()
     p.add_argument("suite", choices=("swe", "bfcl"))
-    p.add_argument("arm", choices=("original", "distill"))
+    p.add_argument("arm", choices=ARMS)
     p.add_argument("data", type=Path)
     p.add_argument("out", type=Path)
     p.add_argument("--controls", action="store_true", help="Test inert and reference patches in fresh sandboxes")

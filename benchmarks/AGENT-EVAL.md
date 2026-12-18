@@ -2,15 +2,15 @@
 
 [Paired results](../results/agents/README.md) · [Selected issues and checksums](agents/swe100.jsonl) · [Scoring](agents/scores.py)
 
-The two trials answer a quality question. Can the model keep calling tools and solve the same problems when it has to choose pages early? We evaluate the whole Original and Distill configurations. This comparison changes both the weights and the page selection policy.
+We compare the same software issues and tool episodes with one attempt per model. Compare Original with Native to measure the combined effects of page selection, cache preference, prefetch and final ranking. Compare the trained variants with Native to hold the read policy fixed.
 
-| Setting | Original | Distill |
-|---|---|---|
-| Weights | Pinned Qwen4 NVFP4 | Same base plus the released update |
-| Page selection | Current index query, on demand | L−3 prefetch, current-query reselection |
-| Residency bonus | 0 | 0.15 |
+| Setting | `original` | `native` | `distill`, `index`, `mixer` |
+| --- | --- | --- | --- |
+| Weights | Pinned Qwen4 NVFP4 | Same base | Same base plus one update |
+| Selection | On demand | L−3, then rerank | L−3, then rerank |
+| Residency bonus | 0 | 0.15 | 0.15 |
 
-Both arms use greedy decoding with thinking enabled, a 131,072-token input ceiling, 6,144 new tokens per call, an 8,192-token prefill chunk and 71 FP8 projections. We render the complete conversation again at each step. A worker serves one episode at a time. The GPU holds 26,214 KV pages (about 102 MiB), the equivalent of a 2 GiB pool shared by 20 active requests. The store has 49,152 pages per layer. It uses [mapped host memory](test-pages.patch) in place of the disk so multiple workers can evaluate independently. The same CUDA code handles selection, residency and attention. Timings from this build do not measure SSD performance.
+All arms use greedy decoding with thinking enabled, a 131,072-token input ceiling, 6,144 new tokens per call, an 8,192-token prefill chunk and 71 FP8 projections. We render the complete conversation again at each step. A worker serves one episode at a time. The GPU holds 26,214 KV pages (about 102 MiB), the equivalent of a 2 GiB pool shared by 20 active requests. The store has 49,152 pages per layer. It uses [mapped host memory](test-pages.patch) in place of the disk so multiple workers can evaluate independently. The same CUDA code handles selection, residency and attention. Timings from this build do not measure SSD performance.
 
 ## Prepare a worker
 
@@ -81,6 +81,22 @@ The [model adapter](agents/motor.py) uses Qwen4’s chat template, SGLang’s re
 
 For parallel execution, start one process per GPU with distinct `GPU` values. For three workers use `--stride 3` and assign `--start 0`, `--start 1` and `--start 2` to different workers. The reported trials assigned the next unused episode as each GPU became free. Partial results never count as a complete pair.
 
+## Hold the read policy fixed
+
+The commands above reproduce the initial pair. For the additional trials, keep the same pinned base, linear projections, tasks, parsers and limits. Native requires no update. Place the two [verified updates](../runtime/README.md#index-checkpoints) at `$WORK/index.safetensors` and `$WORK/mixer.safetensors`. Run each arm once, using a fresh output directory for any repeat.
+
+```bash
+for arm in native index mixer; do
+  python3 "$ag/evaluate.py" swe "$arm" "$DATA" "$RUNS"
+  python3 "$ag/evaluate.py" bfcl "$arm" "$DATA/bfcl" "$RUNS"
+done
+python3 "$ag/scores.py" "$RUNS" --pair native index
+python3 "$ag/scores.py" "$RUNS" --pair native mixer
+python3 "$ag/scores.py" "$RUNS" --pair index mixer
+```
+
+Use `results/agents` in place of `"$RUNS"` to recompute the published pairs without generating answers. The default is Original versus Distill. The SWE environment checks from `--controls` apply to every model pair. They are matched by issue ID. SWE grades the final diff even when the agent hits its call limit. `submitted_and_passed` requires an explicit submission as well.
+
 ## Replay real session inputs on NVMe
 
 The optional `--trace` keeps private model inputs, including tool output and reasoning. Keep the run directory private. The [packer](agents/pack_trace.py) selects issues 21 through 84 in the fixed list and takes the first longest actual input at or below 65,536 tokens from each. It verifies the token lengths against the model log. This replays one call per session in a single batch, without running the tools. Both systems receive the same Distill histories.
@@ -105,4 +121,4 @@ RESULT=agent-distill.json bash runtime/run.sh "${replay[@]}" --mode offload_m3_v
   --adaptation /work/distill.safetensors --bonus .15
 ```
 
-Follow the [shutdown steps](../runtime/README.md) after both runs. Count active history as the sum of actual input lengths times 10 KiB. For decode throughput, remove the first token produced by prefill from each nonempty response, sum the tokens before EOS and divide by the batch's `decode_s`. Finished requests hold their slots. The denominator includes the time until the final request stops or reaches the 256-token limit.
+For Native, use the Distill replay command with `ADAPTER=native:residual`, omit `--adaptation` and keep `--bonus .15`. For Index and Index + Mixer keep `ADAPTER` unset and substitute the corresponding update. Give each run a distinct `RESULT`. Use the same packed input file throughout. Follow the [shutdown steps](../runtime/README.md) after the final run. Count active history as the sum of actual input lengths times 10 KiB. For decode throughput, remove the first token produced by prefill from each nonempty response, sum the tokens before EOS and divide by the batch's `decode_s`. Finished requests hold their slots. The denominator includes the time until the final request stops or reaches the 256-token limit.
