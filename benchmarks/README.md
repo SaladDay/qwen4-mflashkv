@@ -1,5 +1,7 @@
 # Replay the experiments
 
+For Index v0.4, see the [single-GPU performance recipe](PERFORMANCE.md). It uses the same model update as v0.3 with a new FP8 kernel dispatch, layer prefill and a feedback policy for NVMe reads. The original commands below retain their earlier settings.
+
 Use the [pinned runtime](../runtime/README.md). Run from the repository root with `MODEL`, `WORK` and `GPU` exported. All paths passed to Python inside the container use `/work` for `$WORK`. Give each run a new `RESULT` filename. The training corpus and teacher tensors are unnecessary for inference.
 
 The [early index guide](#early-page-selection) uses this same environment and input set.

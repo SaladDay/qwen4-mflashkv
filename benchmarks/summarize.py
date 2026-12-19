@@ -152,7 +152,7 @@ def qa(folders):
         check(len(scores) == 8 * len(rows) == len(set(s["id"] for s in scores)), name)
         by_run[name] = scores
     for name, scores in by_run.items():
-        ref = "qaref1m" if len(scores) == 64 else "qaref256"
+        ref = {64: "qaref1m", 256: "qaref256", 1024: "qaorig32"}[len(scores)]
         # Eight questions share one prompt. Resample complete prompts.
         diff = [a["f1"] - b["f1"] for a, b in zip(scores, by_run[ref], strict=True)]
         change, lo, hi = paired([fmean(diff[i:i+8]) for i in range(0, len(diff), 8)], lambda x: 100*x)

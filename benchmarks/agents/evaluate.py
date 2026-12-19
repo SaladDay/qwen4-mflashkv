@@ -105,7 +105,8 @@ def main(args):
     selected = range(args.start, len(rows), args.stride)[:args.limit]
     if args.start < 0 or args.stride < 1 or not selected:
         raise ValueError("Empty or invalid shard")
-    with worker(["bash", ROOT / "runtime/run.sh", "--agent", args.arm]) as (send, receive):
+    options = ["--shared-reads"] if args.shared_reads else []
+    with worker(["bash", ROOT / "runtime/run.sh", "--agent", args.arm, *options]) as (send, receive):
         if receive("@q4 ") != {"ready": args.arm}:
             raise RuntimeError("Unexpected model")
 
@@ -143,6 +144,7 @@ if __name__ == "__main__":
     p.add_argument("out", type=Path)
     p.add_argument("--controls", action="store_true", help="Test inert and reference patches in fresh sandboxes")
     p.add_argument("--trace", action="store_true", help="Keep the longest eligible SWE prompt privately")
+    p.add_argument("--shared-reads", action="store_true", help="Enable feedback on the L−3 read volume")
     p.add_argument("--start", type=int, default=0)
     p.add_argument("--stride", type=int, default=1)
     p.add_argument("--limit", type=int)

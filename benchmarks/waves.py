@@ -42,7 +42,8 @@ def run(args):
         check_output(cell, records[start:start+width])
         cells.append(cell)
     info = dict(mode="hbm", max_total_num_tokens=tr.max_total_num_tokens, wave=width,
-                fp8_linear=bool(args.fp8_linear), mem_fraction_static=args.fraction)
+                fp8_linear=bool(args.fp8_linear), mem_fraction_static=args.fraction,
+                **bench.benchmark_weights(args))
     with open(os.environ["MFLASHKV_OUT_JSON"], "x") as f:
         json.dump(dict(cells=cells, info=info, complete=True), f, allow_nan=False)
 
@@ -56,4 +57,6 @@ if __name__ == "__main__":
     p.add_argument("--fraction", type=float, default=.932)
     p.add_argument("--chunk", type=int, default=8192)
     p.add_argument("--fp8-linear")
+    p.add_argument("--adaptation")
+    p.set_defaults(early_index=None)
     run(p.parse_args())

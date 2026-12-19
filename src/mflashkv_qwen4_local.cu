@@ -31,7 +31,17 @@ struct Device {
     mflashkv::IoStatus results[qplan::kCapacity];
     int ids[qplan::kCapacity];
     uint8_t bounce[kChunk * BLOCK_BYTES];
+    float price[NUM_QSA_LAYERS];
 };
+
+// The next proposal pays for this one's excess reads. One unit is the
+// mean QSA score of a row. Count only prefetch misses, before writeback.
+__global__ void update_price(Device* d, int q, int bs) {
+    if (d->mode != 2) return;
+    const int budget = min(16 * bs, MFLASHKV_IO_DEPTH - 1);
+    const float excess = (int(d->count) - budget) / float(TOPK_BLKS * bs);
+    d->price[q] = fmaxf(0.0f, d->price[q] + excess);
+}
 
 __global__ void prepare_io(Device* d, int base, const int* ids, int n, uint8_t* data, int limit = INT_MAX) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -214,6 +224,7 @@ struct Engine {
     cudaEvent_t requests_ready = nullptr, io_done = nullptr;
     Device* d = nullptr;
     uint8_t *pool, *tail;
+    bool shared_reads = false;
     int mode = 0, spill, error = 0, next = 0;
     int bases[MAX_BS], reserved[MAX_BS], lengths[MAX_BS];
     uint32_t ngram_pages = 0, loaded = 0;
@@ -270,6 +281,7 @@ struct Engine {
         std::fill_n(bases, MAX_BS, -1);
         std::fill_n(lengths, MAX_BS, 0);
         check(cudaMemset(&d->stats, 0, sizeof(d->stats)));
+        check(cudaMemset(d->price, 0, sizeof(d->price)));
     }
 
     void set_mode(int value) {
@@ -433,6 +445,7 @@ void mflash_cg_destroy(Engine* e) { delete e; }
 int mflash_cg_error(Engine* e) { return e->run([&] { e->sync(); }); }
 void mflash_cg_drain_flushes(Engine* e) { mflash_cg_error(e); }
 void mflash_cg_set_mode(Engine* e, int mode) { e->run([&] { e->set_mode(mode); }); }
+void mflash_cg_enable_shared_reads(Engine* e) { e->shared_reads = true; }
 void mflash_cg_set_residency_bonus(Engine* e, float bonus) {
     e->run([&] { check(cudaMemcpy(&e->d->bonus.scale, &bonus, sizeof(bonus), cudaMemcpyHostToDevice)); });
 }
@@ -558,7 +571,8 @@ int mflash_cg_load_warm(Engine* e, const int* rows, int bs, int quota, const int
 void mflash_cg_apply_residency_bonus(Engine* e, int q, int bs, int stride, float* logits,
                                      const int* lengths, const int* rows, float, cudaStream_t st) {
     apply_residency(q, bs, stride, &e->d->bonus, &e->d->mode,
-        io::lru_view(e->planner.layers[q]), e->d->bases, rows, lengths, logits, st);
+        io::lru_view(e->planner.layers[q]), e->d->bases, rows, lengths, logits, st,
+        e->shared_reads ? e->d->price : nullptr);
 }
 
 void mflash_cg_post_prefetch(Engine* e, int q, int required_mode, int bs, int stride,
@@ -568,6 +582,7 @@ void mflash_cg_post_prefetch(Engine* e, int q, int required_mode, int bs, int st
         auto* d = e->d;
         e->planner.plan(q, bs, stride, ids, rows, seq, &d->mode, d->bases, e->pool, d->requests,
                         &d->count, d->valid, d->resolved, d->tails, &d->stats, st);
+        if (e->shared_reads) update_price<<<1, 1, 0, st>>>(d, q, bs);
         e->post(Operation::Read, st);
     });
 }

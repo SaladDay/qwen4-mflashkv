@@ -1,6 +1,6 @@
 # Reproduce the RTX 5090 runtime
 
-Use the pinned Qwen4 NVFP4 base and the [65 MiB Index update](#index-checkpoints). The [benchmark runner](../benchmarks/JOINT.md) replays fixed text batches. A [local worker](SERVE.md) accepts new requests at batch boundaries. Both run on one GPU. The [Native control](../benchmarks/JOINT.md#run-native-on-the-original-weights) uses the same runtime with the original weights.
+Use the pinned Qwen4 NVFP4 base and the [65 MiB Index update](#index-checkpoints). The [benchmark runner](../benchmarks/PERFORMANCE.md) replays fixed text batches. A [local worker](SERVE.md) accepts new requests at batch boundaries. Both run on one GPU. The [Native control](../benchmarks/JOINT.md#run-native-on-the-original-weights) uses the same runtime with the original weights.
 
 | Component | Measured configuration |
 |---|---|
@@ -43,11 +43,13 @@ Run the [GPU-only check](../benchmarks/README.md#first-run) before configuring a
 
 ```bash
 curl --fail --location --output "$WORK/index.safetensors" \
-  https://github.com/SaladDay/qwen4-mflashkv/releases/download/v0.3.0/qwen4-index.safetensors
+  https://github.com/SaladDay/qwen4-mflashkv/releases/download/v0.4.0/qwen4-index.safetensors
 echo "df76e046e5f693fbac02a12783dfd8d4deded80e07896b4dc251bb7050a2b55d  $WORK/index.safetensors" | sha256sum -c
 ```
 
 Keep `MODEL` pointed at the pinned base. Unset `ADAPTER` and use `--mode offload_m3_v2 --adaptation /work/index.safetensors`. Pass `--residency-bonus .15` for the matrix benchmark or `--bonus .15` for generation and quality. The bonus applies only to early reads. The [full model export](#write-a-complete-checkpoint) also accepts the same file.
+
+For the [v0.4 performance study](../benchmarks/PERFORMANCE.md) use the **same Index checkpoint** as v0.3.0. The SHA256 is unchanged. You can enable the faster FP8 kernels on an RTX 5090 by setting `MFLASHKV_TUNED_FP8=1` before invoking `runtime/run.sh`. The [new read policy](../results/system/README.md) is opt-in with `--shared-reads`. It uses the GPU's measured page misses to adjust the preference for cached pages at L−3. This can change generated text. For equal-length long prompts, `--layer-prefill` reuses the GPU pool across groups of layers. See the [memory requirements](../benchmarks/PERFORMANCE.md#one-gpu-and-one-shared-nvme-queue) before running it.
 
 **Index + Mixer** additionally updates the attention input mixers in the same ten layers. To reproduce that ablation use `/work/mixer.safetensors` instead.
 
@@ -91,7 +93,7 @@ The [initial manifest](../results/joint/models.json) and [adaptation manifest](.
 
 | File | Use | Additional parameters |
 | --- | --- | ---: |
-| [qwen4-index.safetensors](https://github.com/SaladDay/qwen4-mflashkv/releases/download/v0.3.0/qwen4-index.safetensors) | Index · native queries trained on teacher page probabilities | 0 |
+| [qwen4-index.safetensors](https://github.com/SaladDay/qwen4-mflashkv/releases/download/v0.4.0/qwen4-index.safetensors) | Index · native queries trained on teacher page probabilities | 0 |
 | [qwen4-mixer.safetensors](https://github.com/SaladDay/qwen4-mflashkv/releases/download/v0.3.0/qwen4-mixer.safetensors) | Index + Mixer · same objective plus next-token distillation into the backbone | 0 |
 | [qwen4-distill.safetensors](https://github.com/SaladDay/qwen4-mflashkv/releases/download/v0.2.0/qwen4-distill.safetensors) | Distill · teacher KL on generated answers | 0 |
 | [qwen4-replay.safetensors](https://github.com/SaladDay/qwen4-mflashkv/releases/download/v0.2.0/qwen4-replay.safetensors) | Replay · teacher KL and next-token loss on generated answers | 0 |

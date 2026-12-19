@@ -1,6 +1,6 @@
 # Agent evaluation
 
-[Paired results](../results/agents/README.md) · [Selected issues and checksums](agents/swe100.jsonl) · [Scoring](agents/scores.py)
+[Index v0.4](../results/system/TASKS.md) · [Earlier paired results](../results/agents/README.md) · [Selected issues and checksums](agents/swe100.jsonl) · [Scoring](agents/scores.py)
 
 We compare the same software issues and tool episodes with one attempt per model. Compare Original with Native to measure the combined effects of page selection, cache preference, prefetch and final ranking. Compare the trained variants with Native to hold the read policy fixed.
 

@@ -52,13 +52,13 @@ def extract(path, out):
 
 
 def family(name):
-    # This mapping is specific to the pinned SGLang build and the 8 × 1M graph.
+    # This mapping is specific to the pinned SGLang build and RTX 5090 decode graphs.
     if name in OPS:
         return None
     if name in ("Marlin", "route_warp_kernel", "moe_sum_reduce_kernel", "moe_align_block_size_kernel",
                 "count_and_sort_expert_tokens_kernel", "_moe_align_small_numel_kernel"):
         return "MoE"
-    if name in ("device_kernel", "per_token_quant_fp8_cta_kernel"):
+    if name in ("device_kernel", "scaled_mm_kernel", "per_token_quant_fp8_cta_kernel"):
         return "FP8 linear"
     if name in ("Kernel2", "splitKreduce_kernel"):
         return "Other GEMM"
@@ -69,7 +69,7 @@ def family(name):
         return "Sparse attention"
     if name.startswith(("kernel_cutlass_gdn", "_fused_qkvzba_causal_conv1d", "_layer_norm_fwd_1pass")):
         return "GDN"
-    if name in ("qsa_tail_and_pages", "counted_access_kernel", "resolve", "emit"):
+    if name in ("qsa_tail_and_pages", "counted_access_kernel", "resolve", "emit", "update_price"):
         return "KV management"
     return "Other"
 
@@ -92,7 +92,9 @@ def summarize_graphs(folder):
             if category:
                 events[int(a)][category] += 1
                 events[int(b)][category] -= 1
-    for name, per_step in (("Marlin", 80), ("device_kernel", 71), ("kernel_kernel", 10),
+    linear = counts["device_kernel"] + counts["scaled_mm_kernel"]
+    require(linear == 71 * len(bounds), ("FP8 projections", linear))
+    for name, per_step in (("Marlin", 80), ("kernel_kernel", 10),
                            ("SparsePagedAttentionKernel", 10), ("qsa_tail_and_pages", 10)):
         require(counts[name] == per_step * len(bounds), (name, counts[name]))
 

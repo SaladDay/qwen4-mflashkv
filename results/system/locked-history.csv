@@ -1,0 +1,7 @@
+path,arm,pool_gib,prefix_match,prefix_scored,mean_nll,tokens,eos,common_next,lines,columbia,max_six_words,max_24,token_period,char_period
+locked/orig.json,orig,1.0,915,1023,0.4087656476757111,3072,False,9,221,3,2,2,0,0
+locked/demand.json,demand,1.0,926,1023,0.3927928665556655,3072,False,2,241,4,6,2,0,0
+locked/native.json,native,1.0,941,1023,0.3455240913605871,1993,True,9,149,2,3,2,0,0
+locked/fixed.json,fixed,1.0,924,1023,0.38438736562903997,3072,False,2,185,4,4,3,0,0
+locked/primary.json,primary,1.0,955,1023,0.3347039394638971,3072,False,9,223,3,4,3,0,274
+locked/wider.json,wider,1.5,946,1023,0.344020555993847,3072,False,9,227,2,4,2,0,0

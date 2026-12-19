@@ -1,0 +1,5 @@
+run,store,task,eos,cycles,median_words,in_range
+hbmend512,GPU,First,12,0,1923.0,1
+finishwide512,NVMe,First,13,0,1942.5,0
+hbmmoved512,GPU,Last,15,1,438.0,9
+lastwide512,NVMe,Last,16,0,452.5,13

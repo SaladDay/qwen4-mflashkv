@@ -27,12 +27,13 @@ struct QwenBonus {
 };
 
 __global__ void residency_delta(int q, int logits_stride, QwenBonus *bonus, const int32_t *d_mode,
-                                const int32_t *req_slots, const int32_t *comp_lens, const float *logits) {
+                                const int32_t *req_slots, const int32_t *comp_lens, const float *logits,
+                                const float *price) {
     int b = blockIdx.x;
     if (threadIdx.x == 0) bonus->delta[q][b] = 0;
     int mode = *d_mode;
     if (mode != 1 && mode != 2) return;
-    float bonus_scale = bonus->scale;
+    float bonus_scale = bonus->scale + (price ? price[q] : 0.0f);
     if (bonus_scale <= 0.0f) return;
     int clen = comp_lens[b];
     if (clen <= TOPK_BLKS || clen > logits_stride) return;
@@ -85,9 +86,10 @@ __global__ void add_residency(int q, int stride, const QwenBonus *bonus, Directo
 template <class Directory>
 inline void apply_residency(int q, int bs, int stride, QwenBonus *bonus, const int32_t *mode,
                             Directory directory, const int32_t *bases, const int32_t *slots,
-                            const int32_t *lengths, float *logits, cudaStream_t stream) {
+                            const int32_t *lengths, float *logits, cudaStream_t stream,
+                            const float *price = nullptr) {
     if (unsigned(q) >= NUM_QSA_LAYERS || bs <= 0 || bs > MAX_BS || stride <= TOPK_BLKS) return;
-    residency_delta<<<bs, 256, 0, stream>>>(q, stride, bonus, mode, slots, lengths, logits);
+    residency_delta<<<bs, 256, 0, stream>>>(q, stride, bonus, mode, slots, lengths, logits, price);
     dim3 grid((stride + 255) / 256, bs);
     add_residency<<<grid, 256, 0, stream>>>(q, stride, bonus, directory, bases, slots, lengths, logits);
 }

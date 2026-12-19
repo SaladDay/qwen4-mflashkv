@@ -1,0 +1,3 @@
+model,requests,teacher_run,ppl,teacher_positions,qa_run,questions,parsed,em,f1_pct,generation,eos,historical_mass,core32,read_mib_step
+dual,8,ppldual1m,5.778949618128028,2040,qadual1m,64,64,35,71.60828667859917,briefdual,7,0.9130025616846978,0.9626953125,3.3805453431372547
+dualrank,8,ppldualrank1m,5.736214600920261,2040,qadualrank1m,64,64,34,70.30663260350761,briefdualrank,6,0.9125513025093823,0.9617431640625,3.3621629901960786

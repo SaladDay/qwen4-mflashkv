@@ -124,10 +124,11 @@ if __name__ == "__main__":
     p.add_argument("--chunk", type=int, default=8192)
     p.add_argument("--hbm-slots", type=int, default=917504)
     p.add_argument("--bonus", type=float, default=0.0)
-    p.add_argument("--early-index", type=int, choices=(0, 1, 2), help="Layers ahead of QSA (0 keeps the index at attention)")
-    p.add_argument("--adaptation")
+    bench.add_index_args(p)
     args = p.parse_args()
     bench.check_index_args(p, args)
+    if args.layer_prefill and args.inputs.is_file():
+        p.error("Layer prefill expects fixed-length prompt packets")
     if not math.isfinite(args.bonus) or args.bonus < 0:
         p.error("Expected a finite, nonnegative residency bonus")
     if args.mode == "offload_m0_v2" and args.bonus:

@@ -8,6 +8,7 @@ the active Shared NVMe target. HBM runs do not open a storage link.
 """
 import argparse
 import atexit
+from contextlib import nullcontext
 import ctypes
 import functools
 import hashlib
@@ -239,13 +240,18 @@ class MFlashCGController:
     writeback_for_replay = False
 
     def __init__(self, model_runner, lib, hbm_slots: int, use_lookahead: bool, adapters: dict,
-                 residency_bonus: float = 0.0, use_bonus_hook: bool = False, ssd_ngram: bool = False):
+                 residency_bonus: float = 0.0, use_bonus_hook: bool = False, ssd_ngram: bool = False,
+                 layer_prefill: bool = False, shared_reads: bool = False):
         self.model_runner = model_runner
         self.lib = lib
         self.early = getattr(model_runner, "early_index", None)
         self.local = hasattr(lib, "mflash_cg_uses_local")
-        if self.early and not self.local:
-            raise ValueError("The early index requires the Local backend")
+        if (self.early or layer_prefill or shared_reads) and not self.local:
+            raise ValueError("Early indexing, layer prefill and shared reads require the Local backend")
+        if shared_reads and not (adapters and use_lookahead and residency_bonus > 0):
+            raise ValueError("Shared reads require L−3 prefetch and a positive residency bonus")
+        self.layer_prefill = layer_prefill
+        self.stream_prefill = bool(self.early or layer_prefill)
         slots = max_batch(lib) + 4
         self.hbm_slots = int(hbm_slots)
         self.use_lookahead = bool(use_lookahead)
@@ -271,7 +277,7 @@ class MFlashCGController:
         self.window = None
         if self.local:
             from page_window import PageWindow, StreamingWindow
-            self.window = StreamingWindow(self) if self.early else PageWindow(self)
+            self.window = StreamingWindow(self) if self.stream_prefill else PageWindow(self)
             from flashinfer.sparse import qsa_sparse_paged_attention
             self.sparse_qsa = qsa_sparse_paged_attention
             self.k_view, self.v_view = self.all_pages.view(torch.float8_e4m3fn).unbind(2)
@@ -292,6 +298,10 @@ class MFlashCGController:
         # Mode 0 during CUDA graph capture
         lib.mflash_cg_set_mode(self.eng, 0)
         lib.mflash_cg_set_residency_bonus(self.eng, ctypes.c_float(self.residency_bonus))
+        if shared_reads:
+            lib.mflash_cg_enable_shared_reads.argtypes = [ctypes.c_void_p]
+            lib.mflash_cg_enable_shared_reads.restype = None
+            lib.mflash_cg_enable_shared_reads(self.eng)
 
         # Fixed addresses for graph replay. Matrix batches keep the same rows
         # from prefill through the last decode step.
@@ -514,6 +524,7 @@ class MFlashCGController:
                 ctrl.next_ids[q_idx, :len(nxt)].copy_(nxt)
             if resident_only:
                 ctrl.lib.mflash_cg_mask_cold(*args, stream)
+
             return fast_topk(logits, pre_i32, topk=idx_mod.block_topk, row_starts=None)
 
         def join_writeback(layer, args, kwargs, output):
@@ -860,6 +871,8 @@ class MFlashCGController:
                 assert p_len % 4 == 0, f"chunked prefix_len must be multiple of 4, got {p_len}"
                 tot = p_len + c_len
                 if ctrl.window:
+                    if ctrl.layer_prefill:
+                        ctrl.window.stage(q_idx, topk_i32, forward_batch)
                     output = ctrl.window.attend(r_slot, q_idx, p_len, q3, k, v, topk_i32, layer.scaling)
                 elif tot <= FULL_PREFIX_LIMIT:
                     sk, sv = ctrl.ensure_chunk_scratch(tot)
@@ -960,7 +973,7 @@ class MFlashCGController:
                     raise ValueError(f"Invalid request slot: {r_slot}")
                 if q_idx == 0 and pre_l == 0:
                     ctrl.global_req_epoch += 1
-                    if ctrl.early:
+                    if ctrl.stream_prefill:
                         ctrl.window.request = r_slot
                     ctrl.slot_to_greq[r_slot] = ctrl.global_req_epoch
                     ctrl.tail_kv[r_slot].zero_()
@@ -979,7 +992,7 @@ class MFlashCGController:
                     ).contiguous()
                     if ctrl.window:
                         ctrl.window.store(q_idx, start_blk, blks)
-                    if ctrl.early:
+                    if ctrl.stream_prefill:
                         ctrl.window.post(q_idx, blks, start_blk)
                     else:
                         host_ptr = None
@@ -1054,7 +1067,8 @@ def use_external_kv():
 
 def apply_mflash_noop_patches(holder: dict, hbm_slots: int, use_lookahead: bool, adapters: dict,
                              residency_bonus: float = 0.0, force_spill: int = 0,
-                             use_bonus_hook: bool = False, ssd_ngram: bool = False):
+                             use_bonus_hook: bool = False, ssd_ngram: bool = False,
+                             layer_prefill: bool = False, shared_reads: bool = False):
     """In-process patches so QSA full_kv_pool consumes 0 MB HBM while CUDA Graph captures MFlashCGController."""
     from sglang.srt.model_executor.model_runner import ModelRunner
 
@@ -1067,6 +1081,7 @@ def apply_mflash_noop_patches(holder: dict, hbm_slots: int, use_lookahead: bool,
         ctrl = MFlashCGController(
             self, lib, hbm_slots=hbm_slots, use_lookahead=use_lookahead, adapters=adapters,
             residency_bonus=residency_bonus, use_bonus_hook=use_bonus_hook, ssd_ngram=ssd_ngram,
+            layer_prefill=layer_prefill, shared_reads=shared_reads,
         )
         ctrl.force_spill = int(force_spill)
         holder["ctrl"] = ctrl
@@ -1264,17 +1279,24 @@ def prefill_batch(runner, ctrl, prompts_pool, bs, seq_len, chunk_size, max_new):
         reserve = max(DECODE_RESERVE, (max_new + 3) // 4)
         ctrl.begin_sweep(bs, seq_len, reserve)
     t_pf0 = time.perf_counter()
-    for r in range(bs):
-        if ctrl:
-            ctrl.warm_row = r
-            ctrl.next_expected_tokens = len(prompts_pool[r])
-        nxt_r, _, b_r = chunked_prefill_req(runner, r, prompts_pool[r], chunk_size=chunk_size, max_new=max_new)
-        nxt_list.append(nxt_r.reshape(1))
-        if acc_batch is None:
-            acc_batch = b_r
-        else:
-            acc_batch.merge_batch(b_r)
-    torch.cuda.synchronize()
+    plan = nullcontext(chunked_prefill_req)
+    if ctrl and ctrl.layer_prefill:
+        from page_window import layer_prefill
+        if any(len(prompts_pool[r]) != seq_len for r in range(bs)):
+            raise ValueError("Layer prefill requires equal prompt lengths")
+        plan = layer_prefill(ctrl.window, runner, seq_len, chunked_prefill_req)
+    with plan as prefill:
+        for r in range(bs):
+            if ctrl:
+                ctrl.warm_row = r
+                ctrl.next_expected_tokens = len(prompts_pool[r])
+            nxt_r, _, b_r = prefill(runner, r, prompts_pool[r], chunk_size=chunk_size, max_new=max_new)
+            nxt_list.append(nxt_r.reshape(1))
+            if acc_batch is None:
+                acc_batch = b_r
+            else:
+                acc_batch.merge_batch(b_r)
+        torch.cuda.synchronize()
     prefill_s = time.perf_counter() - t_pf0
     prepare_s = 0.0
     if ctrl:
@@ -1525,7 +1547,21 @@ def pin_text_embedding(model):
     model.model.embed_tokens = host
 
 
+def add_index_args(parser):
+    parser.add_argument("--early-index", type=int, choices=(0, 1, 2), help="Layers ahead of QSA (0 keeps the index at attention)")
+    parser.add_argument("--adaptation")
+    parser.add_argument("--layer-prefill", action="store_true", help="Prefill equal-length requests by layer group")
+    parser.add_argument("--shared-reads", action="store_true", help="Use read counts to target 16 cold pages per request up to one queue wave")
+
+
 def check_index_args(parser, args):
+    if args.shared_reads and args.mode != "offload_m3_v2":
+        parser.error("--shared-reads requires offload_m3_v2")
+    if args.layer_prefill and (
+        args.mode not in ("offload_m0_v2", "offload_m3_v2") or args.early_index is not None
+        or getattr(args, "ssd_ngram", False)
+    ):
+        parser.error("Use layer prefill with on-demand or L−3 reads and host N-grams")
     if args.mode == "offload_native" and args.early_index is None:
         parser.error("--early-index is required with offload_native")
     modes = ("offload_native", "hbm", "offload_m0_v2")
@@ -1552,12 +1588,16 @@ def adaptation_hash(path):
 
 def benchmark_weights(args, adapter=None):
     """Identify the update and any separately supplied lookahead selector."""
-    digest = adaptation_hash(args.adaptation)
+    record = dict(adaptation_sha256=adaptation_hash(args.adaptation))
+    if os.getenv("MFLASHKV_TUNED_FP8") == "1":
+        record["tuned_fp8"] = True
+    for key in ("layer_prefill", "shared_reads"):
+        if getattr(args, key, False):
+            record[key] = True
     if args.mode == "offload_m3_v2" and not args.adaptation:
         path = adapter or os.environ["MFLASHKV_ADAPTER_PATH"]
-        selector = path if path.startswith("native:") else adaptation_hash(path)
-        return dict(adaptation_sha256=digest, selector=selector)
-    return dict(adaptation_sha256=digest)
+        record["selector"] = path if path.startswith("native:") else adaptation_hash(path)
+    return record
 
 
 def load_runner(args, fraction, max_tokens, max_reqs, window, bs_capture):
@@ -1687,11 +1727,10 @@ def main():
     parser.add_argument("--calib-bonuses", type=str, default="")
     parser.add_argument("--ssd-ngram", action="store_true",
                         help="Store the FP8 N-gram table after the Local KV area (M3 matrix only)")
-    parser.add_argument("--early-index", type=int, choices=(0, 1, 2), help="Layers ahead of QSA (0 keeps the index at attention)")
-    parser.add_argument("--adaptation")
+    add_index_args(parser)
     args = parser.parse_args()
     check_index_args(parser, args)
-    if (args.early_index is not None or args.adaptation) and not args.matrix:
+    if (args.early_index is not None or args.adaptation or args.layer_prefill or args.shared_reads) and not args.matrix:
         parser.error("Model adaptations require a text matrix")
     if (args.mode == "offload_prev" or args.prefill_chunk) and not args.matrix:
         parser.error("Previous-query prefetch and --prefill-chunk require --matrix")
@@ -1751,7 +1790,7 @@ def main():
             residency_bonus=args.residency_bonus,
             force_spill=args.force_spill,
             use_bonus_hook=(args.residency_bonus > 0.0 or bool(args.calib_bonuses)),
-            ssd_ngram=args.ssd_ngram,
+            ssd_ngram=args.ssd_ngram, layer_prefill=args.layer_prefill, shared_reads=args.shared_reads,
         )
 
     max_reqs = 24 if is_hbm and not args.matrix else args.max_reqs

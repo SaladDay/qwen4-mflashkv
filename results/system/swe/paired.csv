@@ -1,0 +1,5 @@
+reference,candidate,both,lost,gained,neither,exact_p
+released,dispatch,65,8,6,21,0.79052734375
+released,feedback,62,11,4,23,0.11846923828125
+dispatch,feedback,58,13,8,21,0.38331031799316406
+controlrun,feedback,57,14,9,20,0.4048728942871094

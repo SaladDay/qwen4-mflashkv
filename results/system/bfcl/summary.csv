@@ -1,0 +1,5 @@
+config,tasks,passed,calls,tools,malformed,capped,tool_cycles,text_cycles,sessions_with_text_cycles,token_cycles,sessions_with_token_cycles,median_peak,max_peak,at_least_32k,paged_sessions,input_tokens,output_tokens,context_limit,step_limit,reads
+released,200,130,2255,1803,8,5,1,2,2,0,0,11715.5,103495,44,197,30675587,405570,1,0,3651060
+dispatch,200,125,2251,1767,4,0,0,0,0,0,0,11314.5,97996,42,196,29511815,364663,1,0,3204323
+feedback,200,137,2266,1809,3,3,0,3,1,0,0,11693.5,81598,45,197,30359595,393466,0,0,2849205
+controlrun,200,126,2261,1761,5,2,0,0,0,0,0,11613.0,95098,44,197,30584678,383102,1,1,2575057

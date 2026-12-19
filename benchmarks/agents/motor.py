@@ -1,4 +1,5 @@
 """Single-worker greedy completion with the quality-test page store."""
+import argparse
 import json
 import os
 import sys
@@ -32,7 +33,7 @@ def parse_reply(raw, tools):
 
 
 @torch.inference_mode()
-def serve(arm):
+def serve(arm, shared_reads):
     if arm not in ARMS or not hasattr(bench.load_mflash_cg_lib(), "mflash_cg_test_pages"):
         raise ValueError("Use the quality-test build and a supported arm")
     early = arm != "original"
@@ -43,7 +44,7 @@ def serve(arm):
         batch=1, context=131072, chunk=8192, max_new=6144, fraction=.94,
         fp8_linear="/work/linear.safetensors", early_index=None, hbm_slots=26214,
         mode="offload_m3_v2" if early else "offload_m0_v2",
-        adaptation=adaptation, bonus=.15 if early else 0.,
+        adaptation=adaptation, bonus=.15 if early else 0., shared_reads=shared_reads,
     )
     runner, tokenizer, ctrl = load(args, 1, [1])
     try:
@@ -75,4 +76,8 @@ def serve(arm):
 
 
 if __name__ == "__main__":
-    serve(sys.argv[1])
+    parser = argparse.ArgumentParser()
+    parser.add_argument("arm", choices=ARMS)
+    parser.add_argument("--shared-reads", action="store_true")
+    opts = parser.parse_args()
+    serve(opts.arm, opts.shared_reads)

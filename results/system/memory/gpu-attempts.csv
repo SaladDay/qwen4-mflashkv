@@ -1,0 +1,9 @@
+run,workload,status,log_sha256
+hbmshort16oom94,"16K and 64K, 8K chunks, .94 static memory",CUDA out of memory. Tried to allocate 128.00 MiB,e9e73122dd380ad35d694e199ac938928470e120337b2f5ce10f66186068e886
+hbmspread16oom932,"16 × 512K, wave 1, 8K chunks, .932 static memory",CUDA out of memory. Tried to allocate 64.00 MiB,7f17854106b08b288e21418dab614a2b5008236259398c92436fcea2e597bb12
+n-index-none-initial,"NInfer Index on Linux 5.15 tmpfs, loading weights",qwen4_35b_a3b.ninfer: open: Invalid argument,5f35c2c69c581362bf592d8c41fee1b3495a696c73d8eaa36a95950e34346c37
+sg-dflash2-block8,"SGLang Index DFlash2, primary image, CUDA Graph capture",Qwen QSA requires speculative_num_draft_tokens <= the QSA compress ratio (4): the pending index-key ring holds one group; got 8,7843904b34f50585c8eb1b9dd167c4a02b5615fc07bfd81f0090545c1ce0b8da
+sg-dflash2-block4,"SGLang Index DFlash2, primary image, four positions, missing auxiliary states",ValueError: too many values to unpack (expected 2),1d95711f7e6aa38ba94a7a8ce5b8376510d30e39dc4ead39234396396919f831
+brief-sg-mtp,"128 × 4K, SGLang MTP, max 32 active, 196608 slots requested",Loaded weights leave no GPU memory for the KV cache under --mem-fraction-static=0.94,f4b5042431d964239c9b26b42d99bffe920a3b82419e985b4a033e0a20238407
+brief-sg-dflash2,"128 × 4K, SGLang DFlash2, max 32 active, 196608 slots requested",Loaded weights leave no GPU memory for the KV cache under --mem-fraction-static=0.94,67d1ab135d8d52c5eff69fdada0f154ef0102b7ca61ca19722d4291998ef29fe
+pfcheckpool,"Mapped Index at 128 × 32K, 4K chunks, new tokens capped at 4096, full eager buffers",CUDA out of memory. Tried to allocate 64.00 MiB,8e089dc5284cad51c2759977697cb7b969b1c79bc5867dad9281e2d38c02cc0b

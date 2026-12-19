@@ -12,12 +12,13 @@ test "$#" -gt 0
 device=()
 if [[ "$1" == --agent ]]; then
   # Paired quality tests use a mapped store. Never attach an NVMe target.
-  [[ $# == 2 && "$2" =~ ^(original|native|distill|index|mixer)$ && -z "${SHARED_PARTITION:-}" && "$gpu" != cpu ]] || exit 1
+  [[ $# == 2 || ( $# == 3 && "$3" == --shared-reads && "$2" != original ) ]] || exit 1
+  [[ "$2" =~ ^(original|native|distill|index|mixer)$ && -z "${SHARED_PARTITION:-}" && "$gpu" != cpu ]] || exit 1
   test -f "$work/pages.so"
   image=$(cat "$root/benchmarks/agents/image.txt")
   device+=(-i --user "$(id -u):$(id -g)" --cap-drop ALL --security-opt no-new-privileges
            -e MFLASHKV_LIB_PATH=/work/pages.so)
-  set -- python3 -u -B /bench/benchmarks/agents/motor.py "$2"
+  set -- python3 -u -B /bench/benchmarks/agents/motor.py "${@:2}"
 fi
 rt=$(mktemp -d)
 trap 'rm -rf -- "$rt"' EXIT
@@ -27,6 +28,13 @@ docker run --rm --network none --read-only --user "$(id -u):$(id -g)" \
 
 if [[ "$gpu" != cpu ]]; then
   device+=(--gpus "\"device=$gpu\"" -e LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libcuda.so.1)
+fi
+if [[ "${MFLASHKV_TUNED_FP8:-0}" == 1 ]]; then
+  # SGLang dispatches by GPU name and tensor shape. Large matrices keep its default.
+  device+=(-e MFLASHKV_TUNED_FP8=1)
+  for file in "$root"/runtime/tiles/*.json; do
+    device+=(-v "$file:$sg/kernels/ops/gemm/configs/${file##*/}:ro")
+  done
 fi
 if [[ -n "${SHARED_PARTITION:-}" ]]; then
   # This path is a confirmation of the already active target. It is never opened by the container.

@@ -40,6 +40,7 @@ def load(args, width, shapes=None):
         bench.apply_mflash_noop_patches(
             holder, args.hbm_slots, args.mode != "offload_m0_v2", heads,
             residency_bonus=args.bonus, ssd_ngram=args.ssd_ngram,
+            layer_prefill=getattr(args, "layer_prefill", False), shared_reads=getattr(args, "shared_reads", False),
         )
     runner, tokenizer, *_ = bench.load_runner(
         args, args.fraction, budget if disk or serving else None, width, min(1048576, n + cap + 512), shapes

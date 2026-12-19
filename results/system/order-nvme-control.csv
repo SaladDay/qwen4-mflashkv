@@ -1,0 +1,6 @@
+run,policy,condition,eos,cycles,median_words,in_range,mean_repeat8,max_24
+endorig16,original,First,11,1,1585.0,0,0.04035721338143434,12
+ssdlastorig16,original,Last,16,0,458.5,15,0.0,1
+enddual16,index,First,12,1,1679.0,0,0.05233151348100485,27
+endagain16,index,"First, repeat",12,0,1233.0,0,0.007713115668973574,2
+ssdlastindex16,index,Last,15,0,455.5,12,0.002980557593543654,6

@@ -1,0 +1,13 @@
+path,arm,cut,chunk,tokens,eos,common_next,prefix_match,prefix_scored,mean_nll,lines,commas,common_six_words,title,max_24,token_period,char_period
+continuation/orig.json,orig,2800,4096,1296,False,46,2656,2799,0.15857928931478477,1,181,68,0,1,0,0
+continuation/demand.json,demand,2800,4096,477,True,22,2670,2799,0.15814049765304947,1,73,1,0,1,0,0
+continuation/native.json,native,2800,4096,1296,False,46,2692,2799,0.14470451783468405,1,195,26,1,1,0,0
+continuation/fixed.json,fixed,2800,4096,1296,False,19,2675,2799,0.15128342381661608,1,229,2,0,1,0,0
+continuation/primary.json,primary,2800,4096,1296,False,21,2695,2799,0.1398668074783657,1,227,1,0,1,0,0
+continuation/standard.json,standard,2800,8192,1296,False,27,2699,2799,0.14292493942499665,27,151,6,0,2,0,0
+continuation/exact.json,exact,2800,4096,1296,False,19,2687,2799,0.14567164342713185,37,138,6,0,2,0,0
+onset/orig.json,orig,75,4096,3240,True,9,71,74,0.395891808591915,162,92,4,0,2,0,0
+onset/demand.json,demand,75,4096,1773,True,0,66,74,0.42774028570299893,63,75,2,0,1,0,0
+onset/native.json,native,75,4096,2903,True,9,73,74,0.3986736593167832,133,81,2,0,1,0,0
+onset/fixed.json,fixed,75,4096,2273,True,16,71,74,0.43902614736084244,117,55,7,0,1,0,0
+onset/primary.json,primary,75,4096,2423,True,15,68,74,0.4149302258472105,124,108,2,0,1,0,0

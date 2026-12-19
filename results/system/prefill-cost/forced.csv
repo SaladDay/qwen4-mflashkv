@@ -1,0 +1,3 @@
+run,reference,positions,ppl,delta_pct,low95,high95,recall,core32,history_mass,total_mass,mapped_pages_per_step
+pfcheckloss128,pfcheckloss128,32640,5.268399515968747,0.0,0.0,0.0,,,,,11263.066666666668
+pfcheckstage128,pfcheckloss128,32640,5.256132796158994,-0.2328357933480856,-0.4773310468240198,0.013815433151751415,,,,,11262.98431372549

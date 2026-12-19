@@ -1,0 +1,2 @@
+reference,candidate,requests,ppl_pct_change,ppl_pct_lo95,ppl_pct_hi95,em_pp_change,em_pp_lo95,em_pp_hi95,f1_pp_change,f1_pp_lo95,f1_pp_hi95,stop_pp_change,stop_pp_lo95,stop_pp_hi95
+dual,dualrank,8,-0.7394945454051076,-1.726822911620364,0.27656436187496625,-1.5625,-14.0625,9.375,-1.3016540750915746,-9.287574404761905,5.702123397435897,-12.5,-50.0,25.0

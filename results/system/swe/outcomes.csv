@@ -1,0 +1,5 @@
+reference,candidate,gained,lost,gained_over_empty,lost_to_empty,gained_both_patched,lost_both_patched
+released,dispatch,6,8,3,4,3,4
+released,feedback,4,11,3,10,1,1
+dispatch,feedback,8,13,5,9,3,4
+controlrun,feedback,9,14,4,11,5,3

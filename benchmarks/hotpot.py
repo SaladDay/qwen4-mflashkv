@@ -15,7 +15,7 @@ from prompt_batch import chat_frame, load_batch, sha
 from prepare import records
 
 
-def sources(data):
+def sources(data, count=256):
     rows, articles, conflicts = [], {}, set()
     for _, row in records(data, "qa-val"):
         c = row["context"]
@@ -39,17 +39,21 @@ def sources(data):
         if not used & titles and titles <= articles.keys():
             used.update(titles)
             selected.append(row)
-            if len(selected) == 256:
+            if len(selected) == count:
                 break
-    if len(selected) != 256:
+    if len(selected) != count:
         raise ValueError("Insufficient distinct evidence")
     return articles, selected, used
 
 
-def prepare(tok, data, output):
-    articles, selected, used = sources(data)
+def prepare(tok, data, output, extra=False):
+    # Reserve the original 256 questions, including their supporting titles.
+    articles, selected, used = sources(data, 1280 if extra else 256)
+    if extra:
+        selected = selected[256:]
     tokens = {t: tok.tokenize_segment(s) for t, s in articles.items()}
-    for bs, n in [(32, 262144), (8, 1048064)]:
+    batches = [(128, 32768)] if extra else [(32, 262144), (8, 1048064)]
+    for bs, n in batches:
         rng = random.Random(457)
         distractors = [t for t in articles if t not in used]
         rng.shuffle(distractors)
@@ -64,6 +68,8 @@ def prepare(tok, data, output):
             head, tail = chat_frame(tok, "", "\n\n" + task)
             budget = n - len(head) - len(tail)
             remaining = budget - sum(len(tokens[t]) for t in titles)
+            if remaining <= 0:
+                raise ValueError("Evidence exceeds the packet budget")
             # Reserve the last, potentially truncated article for a distractor.
             while remaining > 0:
                 t = distractors.pop()
@@ -133,10 +139,11 @@ if __name__ == "__main__":
     p.add_argument("--data", type=Path, required=True)
     action = p.add_mutually_exclusive_group(required=True)
     action.add_argument("--out", type=Path)
+    action.add_argument("--out-32k", type=Path, help="Pack the next 1,024 questions into 128 new requests")
     action.add_argument("--score", type=Path)
     args = p.parse_args()
     tokenizer = AutoTokenizer.from_pretrained(args.model, trust_remote_code=True)
     if args.score:
         score(tokenizer, args.data, args.score)
     else:
-        prepare(tokenizer, args.data, args.out)
+        prepare(tokenizer, args.data, args.out or args.out_32k, extra=args.out_32k is not None)

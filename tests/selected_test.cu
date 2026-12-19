@@ -34,6 +34,22 @@ int main() {
     d->bases[*row] = 17;
     d->mode = 2;
     io::LruView view{dir};
+    // A sparse layer pays only for the last read batch, never for tail writes.
+    auto feedback = [&](int bs, unsigned reads) {
+        d->count = reads;
+        update_price<<<1,1>>>(d, 1, bs);
+        check(cudaDeviceSynchronize());
+        assert(d->price[0] == 0 && d->count == reads);
+        return d->price[1];
+    };
+    assert(feedback(8, 256) == 1.0f / 32);
+    assert(feedback(8, 128) == 1.0f / 32);
+    d->mode = 3;
+    assert(feedback(8, 4096) == 1.0f / 32);
+    d->mode = 2;
+    assert(feedback(8, 0) == 0 && feedback(8, 0) == 0);
+    assert(feedback(128, MFLASHKV_IO_DEPTH) == 1.0f / 65536);
+    assert(feedback(128, 0) == 0);
     int cases = 0;
     auto launch = [&] {
         qsa_tail_and_pages<<<1,256>>>(0, tail_base, d, view, off, ids, pool, tails,

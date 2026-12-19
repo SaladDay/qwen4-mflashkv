@@ -36,10 +36,14 @@ def replay_inputs(source, prompts, row, cut):
 @torch.inference_mode()
 def run(a):
     source = json.loads(a.history.read_text())
-    a.batch, a.context, a.max_new = 8, 1044480, 4096
-    a.early_index, a.fraction, a.chunk, a.hbm_slots = None, .94, 8192, 622592
-    if (source["batch"], source["wave"], source["context"], source["cap"]) != (8, 8, a.context, a.max_new):
-        raise ValueError("Expected one 8-way briefing batch saved with complete.py --save-ids")
+    a.batch, a.context, a.max_new = source["wave"], source["context"], source["cap"]
+    a.fraction, a.hbm_slots = source["fraction"], source["slots"]
+    if a.chunk is None:
+        a.chunk = source["chunk"]
+    # Only the first wave starts with an empty worker and no prior completions.
+    if not 1 <= a.batch <= source["batch"] == len(source["rows"]) or a.max_new > 4096:
+        raise ValueError("Invalid briefing batch from complete.py --save-ids")
+    source["rows"] = source["rows"][:a.batch]
     if not 0 <= a.row < a.batch or not 1 <= a.cut < a.max_new:
         raise ValueError("Invalid row or cut")
     prompts, rows = load_batch(a.inputs, a.batch, a.context)
@@ -69,8 +73,10 @@ def run(a):
         if pos + 1 < a.max_new:
             feed[pos, a.row] = token
     bench.check_engine(ctrl.lib, ctrl.eng)
+    backend = bench.page_store_metadata(ctrl)
     ctrl.close()
     result = dict(
+        **backend, context=a.context, batch=a.batch, chunk=a.chunk, slots=a.hbm_slots, early_index=a.early_index,
         mode=a.mode, **bench.benchmark_weights(a), bonus=a.bonus,
         row=a.row, cut=a.cut, prompts=[r["sha256"] for r in rows],
         history_sha256=sha(replay.tobytes()), prefix_sha256=sha(replay[:a.cut, a.row].tobytes()),
@@ -90,11 +96,13 @@ if __name__ == "__main__":
     p.add_argument("--row", type=int, default=2)
     p.add_argument("--cut", type=int, default=1800)
     p.add_argument("--mode", choices=("offload_m0_v2", "offload_m3_v2"), required=True)
-    p.add_argument("--adaptation")
+    bench.add_index_args(p)
+    p.add_argument("--chunk", type=int, help="Override the recorded prefill chunk")
     p.add_argument("--fp8-linear", required=True)
     p.add_argument("--save-ids", action="store_true")
-    p.add_argument("--bonus", type=float, choices=(0, 0.075), default=0.)
+    p.add_argument("--bonus", type=float, choices=(0, 0.075, 0.15), default=0.)
     args = p.parse_args()
+    bench.check_index_args(p, args)
     if args.mode == "offload_m0_v2" and args.bonus:
         p.error("On-demand replay has no residency bonus")
     run(args)

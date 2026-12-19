@@ -198,7 +198,8 @@ def run(args):
         if (measured or args.pages) and not args.trace:
             bench.MFlashCGController = ObservedController
         bench.apply_mflash_noop_patches(holder, args.hbm_slots, measured or native, heads,
-                                       residency_bonus=args.bonus if measured or native else 0.)
+                                       residency_bonus=args.bonus if measured or native else 0.,
+                                       layer_prefill=args.layer_prefill, shared_reads=args.shared_reads)
     sizes = sorted({1, width, (bs-1) % width + 1})
     runner, *_ = bench.load_runner(args, args.fraction, None if hbm else width * (n+320),
                                    width, min(1048576, n+1024), sizes)
@@ -273,8 +274,7 @@ if __name__ == "__main__":
     p.add_argument("--bonus", type=float, default=.15)
     p.add_argument("--trace", nargs="?", const="forced", choices=("forced", "greedy"),
                    help="Profile one SSD batch with reference tokens (default) or greedy outputs")
-    p.add_argument("--early-index", type=int, choices=(0, 1, 2), help="Layers ahead of QSA (0 keeps the index at attention)")
-    p.add_argument("--adaptation")
+    bench.add_index_args(p)
     p.add_argument("--pages", action="store_true", help="Record IDs for paired cross-model evaluation")
     args = p.parse_args()
     if args.pages and (args.wave or args.trace or args.mode not in ("offload_native", "offload_m0_v2", "offload_m3_v2")

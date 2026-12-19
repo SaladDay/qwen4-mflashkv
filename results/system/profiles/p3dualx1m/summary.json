@@ -1,0 +1,71 @@
+{
+  "graph_ms": 11.236849825,
+  "active_ms": {
+    "Other": 2.59828855,
+    "FP8 linear": 1.471767075,
+    "Other GEMM": 2.42909965,
+    "GDN": 0.3436692,
+    "MoE": 2.571790575,
+    "Indexer": 4.40613475,
+    "KV management": 0.313265375,
+    "Sparse attention": 0.21930655
+  },
+  "exclusive_ms": {
+    "Other": 1.1882881,
+    "FP8 linear": 0.6867997,
+    "Concurrent": 4.2315506,
+    "Other GEMM": 0.342311825,
+    "GDN": 0.18973835,
+    "Indexer": 2.058829775,
+    "KV management": 0.03324815,
+    "MoE": 0.602762625,
+    "Sparse attention": 0.20199605
+  },
+  "remaining_ms": 0.15166457500000008,
+  "counters": {
+    "Graph": {
+      "samples": 22463,
+      "SMs Active": 63.356319280594754,
+      "SM Issue": 8.866001869741352,
+      "Tensor Active": 6.348306103369986,
+      "DRAM Read Bandwidth": 47.6747985576281,
+      "DRAM Write Bandwidth": 2.8025196990606775
+    },
+    "Indexer": {
+      "samples": 1907,
+      "SMs Active": 72.99580492920818,
+      "SM Issue": 12.45883586785527,
+      "Tensor Active": 4.1179863660199265,
+      "DRAM Read Bandwidth": 66.93287886733088,
+      "DRAM Write Bandwidth": 2.201887781856319
+    },
+    "Concurrent": {
+      "samples": 418,
+      "SMs Active": 99.26555023923444,
+      "SM Issue": 10.076555023923445,
+      "Tensor Active": 5.712918660287081,
+      "DRAM Read Bandwidth": 37.22488038277512,
+      "DRAM Write Bandwidth": 2.2200956937799043
+    },
+    "Gap": {
+      "samples": 2356,
+      "SMs Active": 1.0,
+      "SM Issue": 1.0,
+      "Tensor Active": 0.0,
+      "DRAM Read Bandwidth": 0.38412563667232597,
+      "DRAM Write Bandwidth": 0.10526315789473684
+    },
+    "FP8 linear": {
+      "samples": 532,
+      "SMs Active": 97.81390977443608,
+      "SM Issue": 3.56203007518797,
+      "Tensor Active": 11.407894736842104,
+      "DRAM Read Bandwidth": 95.0657894736842,
+      "DRAM Write Bandwidth": 1.2725563909774436
+    }
+  },
+  "read_ms": 4.3140207,
+  "overlap_pct": 64.07852018419847,
+  "uncovered_ms": 1.549660075,
+  "trailing_ms": 1.451547425
+}

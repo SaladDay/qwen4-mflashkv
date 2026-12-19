@@ -1,0 +1,5 @@
+config,tasks,passed,calls,tools,malformed,capped,tool_cycles,text_cycles,sessions_with_text_cycles,token_cycles,sessions_with_token_cycles,median_peak,max_peak,at_least_32k,paged_sessions,input_tokens,output_tokens,command_cycles,submitted,submitted_and_passed,limit,format_exit,patched,control_n,control_pass,reads
+released,100,73,2659,2547,112,28,0,0,0,1,1,28449.5,55636,30,100,39818302,1711140,0,41,34,55,4,85,99,73,80460272
+dispatch,100,71,2740,2659,81,26,0,0,0,0,0,29744.5,53248,38,100,43414307,1863241,0,34,32,65,1,81,99,71,103314154
+feedback,100,66,2604,2493,111,35,0,1,1,0,0,27984.0,64254,37,100,39990217,1856812,0,41,35,56,3,80,99,66,84703014
+controlrun,100,71,2734,2635,99,26,0,0,0,0,0,30263.0,63805,42,100,43520658,1869397,0,35,31,63,2,85,99,71,70968969

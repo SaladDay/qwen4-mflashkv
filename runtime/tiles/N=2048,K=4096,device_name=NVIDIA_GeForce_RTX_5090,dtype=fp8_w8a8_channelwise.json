@@ -1,0 +1,7 @@
+{
+  "16": {"BLOCK_SIZE_M": 16, "BLOCK_SIZE_N": 16, "BLOCK_SIZE_K": 256, "num_warps": 2, "num_stages": 2},
+  "32": {"BLOCK_SIZE_M": 32, "BLOCK_SIZE_N": 16, "BLOCK_SIZE_K": 256, "num_warps": 4, "num_stages": 2},
+  "64": {"BLOCK_SIZE_M": 16, "BLOCK_SIZE_N": 32, "BLOCK_SIZE_K": 128, "num_warps": 2, "num_stages": 3},
+  "128": {"BLOCK_SIZE_M": 32, "BLOCK_SIZE_N": 32, "BLOCK_SIZE_K": 128, "num_warps": 2, "num_stages": 3},
+  "129": null
+}

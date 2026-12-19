@@ -1,0 +1,71 @@
+{
+  "graph_ms": 14.496716225,
+  "active_ms": {
+    "Other": 2.410976125,
+    "FP8 linear": 3.3418164,
+    "Other GEMM": 2.4280606,
+    "GDN": 0.330238025,
+    "MoE": 2.48580335,
+    "Indexer": 4.266694675,
+    "KV management": 0.235073925,
+    "Sparse attention": 0.221309775
+  },
+  "exclusive_ms": {
+    "Other": 1.262634825,
+    "FP8 linear": 2.1339961,
+    "Concurrent": 4.16635635,
+    "Other GEMM": 0.3227073,
+    "GDN": 0.216940025,
+    "Indexer": 2.122757675,
+    "KV management": 0.029808875,
+    "MoE": 0.661661125,
+    "Sparse attention": 0.204190375
+  },
+  "remaining_ms": 0.14770480000000008,
+  "counters": {
+    "Graph": {
+      "samples": 28983,
+      "SMs Active": 47.130386778456334,
+      "SM Issue": 7.172963461339406,
+      "Tensor Active": 9.872891005071939,
+      "DRAM Read Bandwidth": 36.565020874305624,
+      "DRAM Write Bandwidth": 2.3424076182589793
+    },
+    "Indexer": {
+      "samples": 1874,
+      "SMs Active": 73.08164354322305,
+      "SM Issue": 12.503201707577375,
+      "Tensor Active": 4.159018143009605,
+      "DRAM Read Bandwidth": 66.94450373532551,
+      "DRAM Write Bandwidth": 2.2764140875133405
+    },
+    "FP8 linear": {
+      "samples": 1229,
+      "SMs Active": 55.05126118795769,
+      "SM Issue": 4.651749389747763,
+      "Tensor Active": 45.641985353946296,
+      "DRAM Read Bandwidth": 48.30187144019528,
+      "DRAM Write Bandwidth": 0.9690805532953621
+    },
+    "Gap": {
+      "samples": 5497,
+      "SMs Active": 1.0,
+      "SM Issue": 1.0,
+      "Tensor Active": 0.0,
+      "DRAM Read Bandwidth": 0.44933600145533925,
+      "DRAM Write Bandwidth": 0.17900673094415134
+    },
+    "Concurrent": {
+      "samples": 288,
+      "SMs Active": 59.15277777777778,
+      "SM Issue": 9.79861111111111,
+      "Tensor Active": 10.006944444444445,
+      "DRAM Read Bandwidth": 45.10069444444444,
+      "DRAM Write Bandwidth": 2.5104166666666665
+    }
+  },
+  "read_ms": 7.04110215,
+  "overlap_pct": 54.15549006060081,
+  "uncovered_ms": 3.227958775,
+  "trailing_ms": 3.1096711
+}

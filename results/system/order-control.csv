@@ -1,0 +1,5 @@
+run,policy,condition,eos,cycles,median_words,in_range,mean_repeat8,max_24
+frontorig16,original,First,10,0,1640.0,0,0.023732287211427644,2
+lastorig16,original,Last,16,0,440.0,14,0.0006236958741008021,1
+frontindex16,index,First,13,0,1329.5,0,0.015435465684346386,1
+lastindex16,index,Last,16,0,445.5,14,0.000390625,1
